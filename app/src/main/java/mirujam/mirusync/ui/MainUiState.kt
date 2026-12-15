@@ -1,11 +1,34 @@
 package mirujam.mirusync.ui
 
-import android.net.Uri
-import mirujam.mirusync.data.SourceScanResult
-import mirujam.mirusync.data.remote.SmbConfig
-import mirujam.mirusync.data.remote.SyncPreview
+import mirujam.mirusync.data.repository.RunSummary
 
-data class SourceUiModel(val uri: Uri, val alias: String, val label: String)
+data class SourceUiModel(val uri: String, val alias: String, val label: String)
+
+data class ScannedFileUiModel(val relativePath: String, val size: Long?)
+
+data class SourceScanUiState(
+    val files: List<ScannedFileUiModel>,
+    val complete: Boolean,
+    val errors: List<String>,
+    val visitedDirectories: Int
+)
+
+data class SyncPreviewUiState(
+    val operations: List<String>,
+    val quarantineCount: Int,
+    val requiresBulkDeleteConfirmation: Boolean,
+    val targetWillBeCreated: Boolean
+)
+
+data class ConnectionInput(
+    val host: String,
+    val port: String,
+    val share: String,
+    val username: String,
+    val domain: String,
+    val password: String,
+    val remoteRoot: String
+)
 
 data class ServerDraft(
     val taskName: String = "Android 设备照片备份",
@@ -21,14 +44,13 @@ data class ServerDraft(
 data class MainUiState(
     val draft: ServerDraft = ServerDraft(),
     val sources: List<SourceUiModel> = emptyList(),
-    val scan: SourceScanResult? = null,
+    val scan: SourceScanUiState? = null,
     val scanning: Boolean = false,
     val scanProgress: String = "",
     val syncBusy: Boolean = false,
     val syncStatus: String? = null,
-    val preview: SyncPreview? = null,
-    val previewOperations: List<String>? = null,
-    val lastRun: Pair<String, String>? = null,
+    val preview: SyncPreviewUiState? = null,
+    val lastRun: RunSummary? = null,
     val message: String? = null,
     val connectionChecking: Boolean = false,
     val connectionStatus: String? = null,
@@ -42,12 +64,12 @@ sealed interface MainAction {
     data object SaveDraft : MainAction
     data object ShowServerDialog : MainAction
     data object DismissServerDialog : MainAction
-    data class AddSource(val uri: Uri, val alias: String, val label: String) : MainAction
-    data class RemoveSource(val uri: Uri) : MainAction
+    data class AddSource(val uri: String, val alias: String, val label: String) : MainAction
+    data class RemoveSource(val uri: String) : MainAction
     data object Scan : MainAction
     data object CancelScan : MainAction
-    data class Preview(val config: SmbConfig, val taskKey: String) : MainAction
-    data class Execute(val config: SmbConfig, val taskKey: String) : MainAction
+    data class Preview(val input: ConnectionInput) : MainAction
+    data class Execute(val input: ConnectionInput) : MainAction
     data object CancelSync : MainAction
     data object InvalidatePreview : MainAction
     data object RequestExecutionConfirmation : MainAction

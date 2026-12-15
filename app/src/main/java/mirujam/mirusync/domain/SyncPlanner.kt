@@ -1,9 +1,12 @@
 package mirujam.mirusync.domain
 
-import mirujam.mirusync.data.ScannedFile
+/** Stable identity for the configured remote task target. */
+fun taskKey(host: String, port: String, share: String, root: String): String =
+    "${host.trim().lowercase()}:${port.toIntOrNull() ?: 445}/${share.trim().lowercase()}/${root.trim().replace('\\', '/').trim('/')}"
 
 /** Previously verified object owned by this task. Remote-only entries never appear here. */
 data class SyncedRecord(val relativePath: String, val size: Long?, val modifiedMillis: Long?, val sha256: String? = null)
+data class ScannedFile(val relativePath: String, val size: Long?, val modifiedMillis: Long?)
 data class RemoteFile(val relativePath: String, val size: Long?)
 
 enum class PlannedAction { UPLOAD, SKIP, QUARANTINE, CONFLICT }

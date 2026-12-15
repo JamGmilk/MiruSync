@@ -3,9 +3,9 @@
 ## 当前工程基线
 
 - Android Gradle 工程位于仓库根目录，单模块 `:app`。
-- UI 采用 MVVM + 单向数据流：`MainActivity` 只负责平台 Activity Result（SAF 目录选择）和 Compose 渲染；`MainViewModel` 暴露不可变 `StateFlow<MainUiState>` 并通过 `MainAction` 处理用户事件；`AndroidSyncRepository` 封装 SAF、SQLite、SMB 和同步编排。
-- ViewModel 使用 `viewModelScope` 执行可取消工作，Compose 使用 `collectAsStateWithLifecycle()` 收集页面状态。服务器表单草稿也属于 UI state；密码只存在内存，不进入持久设置。
-- ViewModel 不直接访问数据库、ContentResolver 扫描实现或 SMBJ 类型；经 `SyncRepository` 接口调用数据层。Activity 仍使用 ContentResolver 持久化 SAF 授权，并通过 DocumentsContract 检查来源目录重叠。
+- UI 采用 MVVM + 单向数据流：`MainActivity` 负责 Compose 渲染和平台 Activity Result（SAF 目录选择）；`MainViewModel` 暴露不可变 `StateFlow<MainUiState>` 并通过 `MainAction` 处理用户事件；`AndroidSyncRepository` 封装 SAF、SQLite、SMB 和同步编排。
+- ViewModel 使用 `viewModelScope` 执行可取消工作，Compose 使用 `collectAsStateWithLifecycle()` 收集页面状态。用户操作通过 `MainAction` 进入 ViewModel，ViewModel 发布不可变 `StateFlow<MainUiState>`；服务器表单草稿也属于 UI state，密码只存在内存，不进入持久设置。
+- ViewModel 通过构造参数接收 `SyncRepository`，由应用层 `MainViewModelFactory` 组装 Android 实现；接口使用 `SourceRoot`、`SyncSnapshot`、`ServerConnection` 等应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 负责 SAF 授权与来源重叠检查。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
 - 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。Room schema、operation journal 与进程死亡恢复尚未实现。
 - Kotlin、Jetpack Compose、Gradle Kotlin DSL；namespace 与 application ID 为 `mirujam.mirusync`，`minSdk = 30`、`targetSdk = 37`、Java source/target compatibility 为 11，具体版本以 Gradle 配置为准。
 - 依赖版本集中在 `gradle/libs.versions.toml`。SMBJ 0.15.0 当前用于 SMB 连接和文件操作；库能力不等于目标 NAS 已通过实机兼容验证。
@@ -15,10 +15,12 @@
 ```text
 Compose UI (MainActivity)
   ├── SAF Activity Result launcher
+  ├── MainScreen (state rendering + action callbacks)
   └── MainViewModel + StateFlow<MainUiState> + MainAction
-       └── SyncRepository / AndroidSyncRepository
-            ├── SharedPreferences (configuration and source list)
-            ├── SourceScanner (read-only SAF enumeration)
+       └── SyncRepository (application contracts)
+            └── AndroidSyncRepository (composition and data mapping)
+            ├── LocalSettingsDataSource → SharedPreferences (configuration and source list)
+            ├── SourceScanner → SourceScanCoordinator (read-only SAF enumeration)
             ├── SyncExecutor + SQLiteOpenHelper
             └── SmbRemoteStorage (SMBJ 0.15.0)
 
@@ -31,9 +33,9 @@ Planned: Room / DataStore / operation journal / WorkManager / independent use ca
 
 ```text
 mirujam.mirusync/
-  data/                 SourceScanner、SQLiteOpenHelper、SMBJ 客户端
+  data/                 SourceScanner、SQLiteOpenHelper、SMBJ 客户端及 RepositoryResult 映射
   data/repository/      SyncRepository 与 AndroidSyncRepository
-  domain/               当前纯同步 planner 与计划模型
+  domain/               不依赖 Android/data 的同步 planner 与计划模型
   ui/                   Compose 页面、MainViewModel、MainUiState/MainAction
   worker/               尚未实现；后续 WorkManager 入口
   security/             尚未实现独立凭据存取层

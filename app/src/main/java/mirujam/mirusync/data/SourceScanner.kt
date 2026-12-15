@@ -10,10 +10,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Read-only SAF scan. A result is complete only when every reachable directory query succeeds. */
-data class ScannedFile(val relativePath: String, val size: Long?, val modifiedMillis: Long?, val documentId: String? = null, val documentUri: Uri? = null)
+data class SourceDocument(val relativePath: String, val size: Long?, val modifiedMillis: Long?, val documentId: String? = null, val documentUri: Uri? = null)
 
 data class SourceScanResult(
-    val files: List<ScannedFile>,
+    val files: List<SourceDocument>,
     val complete: Boolean,
     val errors: List<String>,
     val visitedDirectories: Int,
@@ -23,7 +23,7 @@ data class SourceScanResult(
 
 class SourceScanner(private val resolver: ContentResolver) {
     suspend fun scan(treeUri: Uri, onProgress: suspend (Int, Int) -> Unit = { _, _ -> }): SourceScanResult = withContext(Dispatchers.IO) {
-        val files = mutableListOf<ScannedFile>()
+        val files = mutableListOf<SourceDocument>()
         val errors = mutableListOf<String>()
         var visited = 0
         var processedFiles = 0
@@ -72,7 +72,7 @@ class SourceScanner(private val resolver: ContentResolver) {
                         if (cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR) {
                             pending.add(id to path)
                         } else {
-                            files += ScannedFile(
+                            files += SourceDocument(
                                 path,
                                 if (cursor.isNull(sizeCol)) null else cursor.getLong(sizeCol),
                                 if (cursor.isNull(modifiedCol)) null else cursor.getLong(modifiedCol),

@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.SourceScanResult
+import mirujam.mirusync.domain.ScannedFile as PlannerFile
 import mirujam.mirusync.domain.PlannedAction
 import mirujam.mirusync.domain.RemoteFile
 import mirujam.mirusync.domain.SyncedRecord
@@ -25,7 +26,7 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
         if (listing !is SmbResult.Success) return@withContext listing.asFailure("无法读取远端清单")
         val records = activeSourceRecords(scan, database.records(taskKey))
         if (!listing.value.rootExists && records.isNotEmpty()) return@withContext SmbResult.Failure(SmbResult.Category.TARGET_MISSING, "任务目标目录不存在；为保护远端备份，未生成删除计划。请确认目标后重建并重新预览")
-        val plan = SyncPlanner.plan(scan.files, true, records, listing.value.files.map { RemoteFile(it.relativePath, it.size) })
+        val plan = SyncPlanner.plan(scan.files.map { PlannerFile(it.relativePath, it.size, it.modifiedMillis) }, true, records, listing.value.files.map { RemoteFile(it.relativePath, it.size) })
         val threshold = maxOf(20, (records.size * 0.05).toInt())
         SmbResult.Success(SyncPreview(plan.operations.map { "${it.action} · ${it.relativePath} · ${it.reason}" }, plan.quarantines, plan.quarantines >= threshold, !listing.value.rootExists))
     }.also { config.password.fill('\u0000') }
@@ -51,7 +52,7 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
             val taskRecords = database.records(taskKey)
             val records = activeSourceRecords(scan, taskRecords)
             if (!listing.value.rootExists && records.isNotEmpty()) return@withContext fail(runId, started, "任务目标目录不存在，为防止将整个备份当作删除，已停止同步。请重新确认目标并预览")
-            val plan = SyncPlanner.plan(scan.files, true, records, listing.value.files.map { RemoteFile(it.relativePath, it.size) })
+            val plan = SyncPlanner.plan(scan.files.map { PlannerFile(it.relativePath, it.size, it.modifiedMillis) }, true, records, listing.value.files.map { RemoteFile(it.relativePath, it.size) })
             val actualPlan = plan.operations.map { "${it.action} · ${it.relativePath} · ${it.reason}" }
             if (actualPlan != expectedPlan) return@withContext fail(runId, started, "本地或远端状态已变化，请重新预览")
             val deleteThreshold = maxOf(20, (records.size * 0.05).toInt())

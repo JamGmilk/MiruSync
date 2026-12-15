@@ -1,6 +1,6 @@
 package mirujam.mirusync
 
-import mirujam.mirusync.data.ScannedFile
+import mirujam.mirusync.domain.ScannedFile
 import mirujam.mirusync.domain.PlannedAction
 import mirujam.mirusync.domain.RemoteFile
 import mirujam.mirusync.domain.SyncedRecord
