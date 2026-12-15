@@ -1,0 +1,28 @@
+# Gradle and Kotlin build state
+.gradle/
+.kotlin/
+**/build/
+
+# Local Android SDK configuration
+local.properties
+
+# Android Studio / IntelliJ IDEA project and user state
+.idea/
+*.iml
+
+# Native build outputs
+.externalNativeBuild/
+.cxx/
+
+# Android build outputs and captures
+captures/
+
+# Local signing credentials and keystores
+keystore.properties
+secrets.properties
+*.jks
+*.keystore
+
+# Operating system files
+.DS_Store
+Thumbs.db
