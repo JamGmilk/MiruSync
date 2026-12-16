@@ -13,6 +13,7 @@ import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.ScanStore
 import mirujam.mirusync.data.SourceScanner
 import mirujam.mirusync.data.remote.SmbRemoteStorage
+import mirujam.mirusync.data.remote.SmbResult
 import mirujam.mirusync.data.remote.SyncExecutor
 import mirujam.mirusync.domain.SyncRepository
 import mirujam.mirusync.domain.model.RepositoryResult
@@ -113,7 +114,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     }
 
     private fun staleScan() = RepositoryResult.Failure(
-        FailureCategory.INVALID_CONFIGURATION, "目标、来源或读取授权已变化，请重新扫描并预览"
+        FailureCategory.PLAN_CHANGED, "目标、来源或读取授权已变化，请重新扫描并预览"
     )
 
     override suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String): RepositoryResult<SyncPreviewResult> {
@@ -152,7 +153,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
                             expectedPlan.scanIds != scan.scanIds || !scanCoordinator.matchesPersisted(taskKey, scan)
                         ) return@withLock staleScan()
                         if (expectedPlan.requiresBulkDeleteConfirmation && !approveBulkDeletes) {
-                            return@withLock RepositoryResult.Failure(FailureCategory.INVALID_CONFIGURATION, "删除数量达到保护阈值，请重新预览并确认")
+                            return@withLock RepositoryResult.Failure(FailureCategory.PLAN_CHANGED, "删除数量达到保护阈值，请重新预览并确认")
                         }
                         suspend fun refresh(): SyncSnapshot? {
                             if (!matchesConfiguration(scan, taskKey, connection)) return null
@@ -180,7 +181,15 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     override suspend fun testConnection(connection: ServerConnection): RepositoryResult<String> {
         val config = connection.toSmbConfig()
         return try {
-            remote.testConnection(config).toRepositoryResult()
+            configMutex.withLock {
+                val saved = settings.loadServerSettings()
+                val result = remote.testConnection(config)
+                if (result is SmbResult.Success &&
+                    saved.host == connection.host && saved.port == connection.port && saved.share == connection.share &&
+                    saved.remoteRoot == connection.remoteRoot && saved.username == connection.username && saved.domain == connection.domain) {
+                    executor.reconcile(config, saved.key()).map { result.value }
+                } else result.toRepositoryResult()
+            }
         } finally {
             config.password.fill('\u0000')
             connection.password.fill('\u0000')
@@ -188,7 +197,9 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     }
 
     override suspend fun latestRun(): RunSummary? = withContext(Dispatchers.IO) {
-        database.latestRun()?.let { RunSummary(status = it.first, summary = it.second) }
+        configMutex.withLock {
+            database.latestRun(settings.loadServerSettings().key())?.let { RunSummary(status = it.first, summary = it.second) }
+        }
     }
 
 }

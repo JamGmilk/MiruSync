@@ -8,7 +8,7 @@
 - ViewModel 通过构造参数接收 domain 层的 `SyncRepository` 端口，由 `MainViewModelFactory` 注入 Android data 实现；进程级 `SyncRepositoryProvider` 惰性共享 Repository（及其 `BackupDatabase`），避免每个 Factory/ViewModel 重复构造数据库。共享资源不由 ViewModel 关闭。接口使用 `domain.model` 中的应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 只转发选择结果，数据层 `SourceSelection` 在 I/O dispatcher 上负责 SAF 读取授权、来源重叠检查与保存。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
 - `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通确认和大量移除二次确认。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。`pendingPlan` 仅在 `StateFlow.update` 外赋值，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
 - `SyncExecutor` 将扫描和远端清单映射为领域输入。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。预览校验并绑定最新的已持久化扫描 ID，执行消费一次性预览。含回收站操作时在执行锁及配置锁内复扫，按路径与元数据比较文件和目录集合（忽略顺序与新 ID），重读远端和记录并重算整个计划；移除阶段再复核候选，在每次 rename 前重新确认本地证据。锁内使用不再获取配置锁的扫描入口。快照目前也留在 ViewModel 内存，页面只拿简要统计；锁与审批不跨进程。
-- 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。Room schema、operation journal 与进程死亡恢复尚未实现。
+- 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。SQLite v6 已实现操作日志和进程中断恢复；未引入 Room。
 - Kotlin、Jetpack Compose、Gradle Kotlin DSL；namespace 与 application ID 为 `mirujam.mirusync`，`minSdk = 30`、`targetSdk = 37`、Java source/target compatibility 为 11，具体版本以 Gradle 配置为准。
 - 依赖版本集中在 `gradle/libs.versions.toml`。SMBJ 0.15.0 当前用于 SMB 连接和文件操作；库能力不等于目标 NAS 已通过实机兼容验证。
 
@@ -26,7 +26,7 @@ Compose UI (MainActivity)
             ├── SyncExecutor + SQLiteOpenHelper
             └── SmbRemoteStorage (SMBJ 0.15.0)
 
-待完善：操作日志与中断对账
+SQLite：任务运行记录、文件操作日志与只读对账
 ```
 
 差异算法不依赖 SMBJ 类型，SMB 调用集中在 `SmbRemoteStorage`。当前实现尚未抽象通用 `RemoteStorage` 接口，也未验证所有 NAS 对 SMB rename/replace 的行为；设备兼容性结论必须通过目标服务器实测后记录。
@@ -71,11 +71,11 @@ mirujam.mirusync/
 
 ## 数据层
 
-当前 SharedPreferences 保存一个服务器任务的非秘密配置和 SAF 来源 URI；SQLiteOpenHelper 保存成功文件记录与最近运行摘要。未实现 Room/DataStore、operation journal、多任务关系或专用凭据存取层。服务器密码不持久化，由用户在内存表单中提供；不得写入日志或持久化存储。若未来增加凭据保存，需采用 Android 适用的密钥保护方案，不要自创加密算法。
+当前 SharedPreferences 保存一个服务器任务的非秘密配置和 SAF 来源 URI；SQLiteOpenHelper 保存成功文件记录与最近运行摘要。未实现 Room/DataStore、多任务关系或专用凭据存取层。服务器密码不持久化，由用户在内存表单中提供；不得写入日志或持久化存储。若未来增加凭据保存，需采用 Android 适用的密钥保护方案，不要自创加密算法。
 
 建议持久化的文件记录字段：`taskId`、`sourceId`、规范化的 `relativePath`、可选 URI/document ID、可空 size、可空 modified time、可空 SHA-256、上次成功上传时的源快照、远端相对路径、最近一次完整扫描标识及状态。首版可沿用目标 `task_key`，以 `(task_key, source_id, path)` 唯一标识记录，另行检查同一目标下跨来源的路径冲突。`source_id` 在添加来源时生成并持久化。配置、扫描、历史记录和执行校验使用同一标识。旧记录无法确认归属时保留为只读历史，禁止据此覆盖或移除。大小、时间和路径信息不能单独证明内容绝对相同；规划器须清晰区分“快速元数据策略”和“内容校验策略”。
 
-当前运行表仅保存开始时间、最终状态和摘要；同步操作没有持久化 journal，进程死亡后的恢复尚未实现。后续运行记录应增加阶段、扫描完整性与取消状态；操作记录应能识别临时上传、校验、发布或回收站移动的完成状态。
+SQLite v6 迁移保留旧运行，未绑定目标的旧行不进入当前目标历史。`OperationJournal` 保存任务、来源、正式与暂存路径、校验摘要和阶段；先持久化 rename 意图，收到服务器确认后再以单一事务提交成功索引与完成阶段。数据库首次打开时将遗留 `RUNNING` 标为 `INTERRUPTED`。保存目标或取消执行后刷新目标历史。启动不保存凭据、也不自动连接；对当前目标提供凭据后，通过连接测试、预览或执行入口只读核对未完成操作。
 
 ## 路径与安全
 
@@ -91,4 +91,4 @@ mirujam.mirusync/
 - SAF I/O、哈希、SMB I/O 不运行在主线程。执行循环在文件操作边界检查协程取消；SMBJ 调用是同步阻塞调用，取消不保证即时中断当前网络操作，需结合客户端超时和资源关闭处理。
 - 当前大文件使用固定 128 KiB 缓冲区流式传输，不整体载入 RAM；SMBJ 客户端配置 60 秒连接/读取超时。尚未实现自动重试与退避。目标设计应为可重试网络错误设置有限重试，并排除权限、认证和冲突错误。
 - 前台可见的手动长任务应遵从目标 SDK 的后台/前台服务规则；后台定时功能后续用 WorkManager，WorkManager 不承诺准点运行。不要把任务计划和 UI 生命周期绑定。
-- 上传采用远端临时文件，成功并验证后才发布最终路径；如果 SMB server/provider 不支持所需 rename/replace 语义，使用保守策略且不得留下看似成功的半文件。
+- 上传采用远端临时文件，成功并验证后才发布最终路径；正式发布仅允许不覆盖 rename：SMBJ 0.15.0 的 `FileRenameInformation` 无法将替换绑定到已验证的目标对象。现有目标即使哈希与同来源记录相符亦保留并报冲突。设备/NAS 分享模式及 rename 行为待实测。

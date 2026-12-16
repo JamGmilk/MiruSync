@@ -8,7 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import mirujam.mirusync.domain.SyncedRecord
 
 /** Small durable index for task-owned files; source files are never stored or modified here. */
-class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db", null, 5) {
+class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db", null, 6) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
     }
@@ -16,7 +16,8 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
     override fun onCreate(db: SQLiteDatabase) {
         createSyncedFiles(db)
         ScanStore.createTables(db)
-        db.execSQL("CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, started INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, started INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, task_key TEXT)")
+        OperationJournal.createTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -27,6 +28,18 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
         }
         if (oldVersion < 4) createSyncedFiles(db)
         if (oldVersion < 5) ScanStore.createTables(db)
+        if (oldVersion < 6) {
+            // Unscoped legacy runs remain on disk but cannot appear as this target's history.
+            db.execSQL("ALTER TABLE runs ADD COLUMN task_key TEXT")
+            OperationJournal.createTables(db)
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            db.execSQL("UPDATE runs SET status='INTERRUPTED', summary='运行中断；已提交记录保留，未确认操作需对账' WHERE status='RUNNING'")
+        }
     }
 
     private fun createSyncedFiles(db: SQLiteDatabase) {
@@ -93,12 +106,22 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
         check(deleted == 1) { "Expected to remove one synced file record" }
     }
 
-    @Synchronized fun addRun(id: String, started: Long, status: String, summary: String) {
-        val values = ContentValues().apply { put("id", id); put("started", started); put("status", status); put("summary", summary) }
-        check(writableDatabase.insertWithOnConflict("runs", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
-            "Failed to save run record"
-        }
+    internal fun startRun(id: String, taskKey: String) {
+        writableDatabase.insertOrThrow("runs", null, ContentValues().apply {
+            put("id", id)
+            put("task_key", taskKey)
+            put("started", System.currentTimeMillis())
+            put("status", "RUNNING")
+            put("summary", "同步进行中")
+        })
     }
 
-    @Synchronized fun latestRun(): Pair<String, String>? = readableDatabase.rawQuery("SELECT status,summary FROM runs ORDER BY started DESC LIMIT 1", null).use { if (it.moveToFirst()) it.getString(0) to it.getString(1) else null }
+    internal fun finishRun(id: String, status: String, summary: String) {
+        val values = ContentValues().apply { put("status", status); put("summary", summary) }
+        check(writableDatabase.update("runs", values, "id=? AND status='RUNNING'", arrayOf(id)) == 1)
+    }
+
+    fun latestRun(taskKey: String): Pair<String, String>? = writableDatabase.rawQuery(
+        "SELECT status,summary FROM runs WHERE task_key=? ORDER BY rowid DESC LIMIT 1", arrayOf(taskKey)
+    ).use { if (it.moveToFirst()) it.getString(0) to it.getString(1) else null }
 }

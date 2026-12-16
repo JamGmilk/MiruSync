@@ -3,6 +3,8 @@ package mirujam.mirusync.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -78,6 +80,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                 block()
             } catch (cancelled: CancellationException) {
                 if (operation == Operation.PREVIEWING || operation == Operation.SCANNING) invalidatePlan(clearScan = true)
+                if (operation == Operation.EXECUTING) withContext(NonCancellable) { refreshRun() }
                 mutable.update { it.copy(syncStatus = "操作已取消；已完成文件保留") }
                 throw cancelled
             } catch (_: Exception) {
@@ -106,8 +109,9 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         repository.saveServerSettings(settings)
         invalidatePlan(clearScan = true)
         mutable.update {
-            it.copy(settings = settings, editor = null, scan = null, preview = null, syncStatus = null, connectionStatus = null)
+            it.copy(settings = settings, editor = null, scan = null, preview = null, syncStatus = null, connectionStatus = null, lastRun = null)
         }
+        refreshRun()
     }
 
     private fun add(uri: String) = run(Operation.SAVING, "保存来源目录失败，请重新添加") {
@@ -206,11 +210,15 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                     is RepositoryResult.Failure -> mutable.update { it.copy(message = result.message, syncStatus = null) }
                 }
             }
-            val latest = try { repository.latestRun() } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) { null }
-            mutable.update { it.copy(lastRun = latest) }
+            refreshRun()
         }
+    }
+
+    private suspend fun refreshRun() {
+        val latest = try { repository.latestRun() } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { null }
+        mutable.update { it.copy(lastRun = latest) }
     }
 
 }
