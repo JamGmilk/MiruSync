@@ -5,7 +5,9 @@ data class SyncFile(
     val relativePath: String,
     val size: Long?,
     val modifiedMillis: Long?,
-    val documentUri: String?
+    val documentUri: String?,
+    val sourceId: String,
+    val documentId: String?
 )
 
 data class SyncSnapshot(
@@ -13,11 +15,16 @@ data class SyncSnapshot(
     val complete: Boolean,
     val errors: List<String>,
     val visitedDirectories: Int,
-    val sourceAliases: Set<String>,
-    val sourceUris: Set<String>
+    val sources: List<SourceRoot>
 )
 
-data class SourceRoot(val uri: String, val alias: String, val label: String)
+data class SourceRoot(
+    val uri: String,
+    val alias: String,
+    val label: String,
+    val sourceId: String,
+    val hasReadPermission: Boolean
+)
 
 data class RunSummary(val status: String, val summary: String)
 

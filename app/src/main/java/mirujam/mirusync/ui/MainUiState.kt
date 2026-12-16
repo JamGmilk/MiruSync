@@ -58,7 +58,7 @@ sealed interface MainAction {
     data object ShowServerDialog : MainAction
     data object DismissServerDialog : MainAction
     data class SourcePicked(val uri: String) : MainAction
-    data class RemoveSource(val uri: String) : MainAction
+    data class RemoveSource(val sourceId: String) : MainAction
     data object Scan : MainAction
     data object Preview : MainAction
     data object Execute : MainAction

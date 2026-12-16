@@ -53,14 +53,13 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             }
             else -> when (action) {
                 MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
-                is MainAction.SourcePicked -> add(action.uri, current.sources)
-                is MainAction.RemoveSource -> if (current.sources.any { it.uri == action.uri }) {
+                is MainAction.SourcePicked -> add(action.uri)
+                is MainAction.RemoveSource -> if (current.sources.any { it.sourceId == action.sourceId }) {
                     run(Operation.SAVING, "移除来源失败，请重试") {
-                        repository.removeSource(action.uri)
-                        replaceSources(current.sources.filterNot { it.uri == action.uri })
+                        replaceSources(repository.removeSource(action.sourceId))
                     }
                 }
-                MainAction.Scan -> if (current.sources.isNotEmpty()) scan(current.sources)
+                MainAction.Scan -> if (current.sources.isNotEmpty()) scan()
                 MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current)) preview(current)
                 MainAction.Execute -> if (current.preview != null && hasPassword(current)) {
                     mutable.update { it.copy(confirmation = Confirmation.EXECUTION) }
@@ -110,9 +109,9 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         }
     }
 
-    private fun add(uri: String, sources: List<SourceRoot>) = run(Operation.SAVING, "保存来源目录失败，请重新添加") {
-        when (val result = repository.addSource(uri, sources)) {
-            is RepositoryResult.Success -> replaceSources(sources + result.value)
+    private fun add(uri: String) = run(Operation.SAVING, "保存来源目录失败，请重新添加") {
+        when (val result = repository.addSource(uri)) {
+            is RepositoryResult.Success -> replaceSources(result.value)
             is RepositoryResult.Failure -> mutable.update { it.copy(message = result.message) }
         }
     }
@@ -122,10 +121,10 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         mutable.update { it.copy(sources = sources, scan = null, preview = null, syncStatus = null) }
     }
 
-    private fun scan(sources: List<SourceRoot>) = run(Operation.SCANNING, "扫描未完成；请检查文件夹授权后重试") {
+    private fun scan() = run(Operation.SCANNING, "扫描未完成；请检查文件夹授权后重试") {
         invalidatePlan(clearScan = true)
         mutable.update { it.copy(scanProgress = "正在准备扫描…", scan = null, preview = null, syncStatus = null) }
-        val result = repository.scan(sources) { progress -> mutable.update { it.copy(scanProgress = progress) } }
+        val result = repository.scan { progress -> mutable.update { it.copy(scanProgress = progress) } }
         currentCoroutineContext().ensureActive()
         snapshot = result.takeIf { it.complete }
         val summary = SourceScanUiState(
@@ -135,7 +134,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             unknownSizes = result.files.count { it.size == null },
             complete = result.complete, errors = result.errors, visitedDirectories = result.visitedDirectories
         )
-        mutable.update { it.copy(scan = summary) }
+        mutable.update { it.copy(sources = result.sources, scan = summary) }
     }
 
     private fun invalidatePlan(clearScan: Boolean) {

@@ -7,8 +7,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import mirujam.mirusync.data.BackupDatabase
-import mirujam.mirusync.data.SourceScanResult
-import mirujam.mirusync.domain.ScannedFile as PlannerFile
+import mirujam.mirusync.domain.model.SyncSnapshot
+import android.net.Uri
 import mirujam.mirusync.domain.PlannedAction
 import mirujam.mirusync.domain.SyncPlanning
 import mirujam.mirusync.domain.SyncPlanning.ExecutionDecision
@@ -23,18 +23,18 @@ data class ExecutionSummary(val runId: String, val uploaded: Int, val skipped: I
 
 /** Serial run coordinator. Successful file ownership is persisted only after verified publication. */
 class SyncExecutor(private val resolver: ContentResolver, private val database: BackupDatabase, private val remote: SmbRemoteStorage) {
-    suspend fun preview(config: SmbConfig, scan: SourceScanResult, taskKey: String): SmbResult<SyncPreviewResult> = withContext(Dispatchers.IO) {
-        if (!scan.complete || scan.sourceAliases.isEmpty() || scan.sourceUris.isEmpty()) return@withContext SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "扫描不完整或没有有效来源，已禁止远端删除计划")
+    suspend fun preview(config: SmbConfig, scan: SyncSnapshot, taskKey: String): SmbResult<SyncPreviewResult> = withContext(Dispatchers.IO) {
+        if (!scan.complete || scan.errors.isNotEmpty() || scan.sources.isEmpty() || scan.sources.any { !it.hasReadPermission }) return@withContext SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "扫描不完整或没有有效来源，已禁止远端删除计划")
         val listing = remote.listFiles(config)
         if (listing !is SmbResult.Success) return@withContext listing.asFailure("无法读取远端清单")
-        val plan = planSync(scan, database.records(taskKey), listing.value)
+        val plan = planSync(taskKey, scan, database.records(taskKey), listing.value)
             ?: return@withContext SmbResult.Failure(SmbResult.Category.TARGET_MISSING, "任务目标目录不存在；为保护远端备份，未生成删除计划。请确认目标后重建并重新预览")
         SmbResult.Success(plan)
     }.also { config.password.fill('\u0000') }
 
     suspend fun execute(
         config: SmbConfig,
-        scan: SourceScanResult,
+        scan: SyncSnapshot,
         taskKey: String,
         expectedPlan: SyncPreviewResult,
         approveDeletes: Boolean,
@@ -44,14 +44,14 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
         val started = System.currentTimeMillis()
         database.addRun(runId, started, "RUNNING", "同步进行中")
         try {
-            if (!scan.complete || scan.sourceAliases.isEmpty() || scan.sourceUris.isEmpty() || scan.files.any { it.documentUri == null }) return@withContext fail(runId, started, "源扫描不完整或来源授权不可用，已取消同步")
+            if (!scan.complete || scan.errors.isNotEmpty() || scan.sources.isEmpty() || scan.sources.any { !it.hasReadPermission } || scan.files.any { it.documentUri == null }) return@withContext fail(runId, started, "源扫描不完整或来源授权不可用，已取消同步")
             val persistedReadGrants = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }.toSet()
-            if (!scan.sourceUris.all { it in persistedReadGrants }) return@withContext fail(runId, started, "至少一个来源的只读授权已撤销；请重新授权并重新扫描")
+            if (!scan.sources.all { Uri.parse(it.uri) in persistedReadGrants }) return@withContext fail(runId, started, "至少一个来源的只读授权已撤销；请重新授权并重新扫描")
             withContext(Dispatchers.Main.immediate) { onProgress("正在读取远端清单") }
             val listing = remote.listFiles(config)
             if (listing !is SmbResult.Success) return@withContext fail(runId, started, (listing as SmbResult.Failure).message)
             val taskRecords = database.records(taskKey)
-            val plan = planSync(scan, taskRecords, listing.value)
+            val plan = planSync(taskKey, scan, taskRecords, listing.value)
                 ?: return@withContext fail(runId, started, "任务目标目录不存在，为防止将整个备份当作删除，已停止同步。请重新确认目标并预览")
             when (SyncPlanning.checkExecution(plan, expectedPlan, approveDeletes)) {
                 ExecutionDecision.PLAN_CHANGED -> return@withContext fail(runId, started, "本地或远端状态已变化，请重新预览")
@@ -65,6 +65,8 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
             var quarantined = 0
             var failed = 0
             var sent = 0L
+            val sourcesByAlias = scan.sources.associateBy { it.alias }
+            val remotePaths = listing.value.files.mapTo(hashSetOf()) { it.relativePath }
             val scanByPath = scan.files.mapNotNull { file -> SyncPlanner.normalize(file.relativePath)?.let { it to file } }.toMap()
             for ([index, operation] in plan.operations.withIndex()) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -74,10 +76,17 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
                     PlannedAction.UPLOAD -> {
                         withContext(Dispatchers.Main.immediate) { onProgress("上传 ${index + 1}/${plan.operations.size}：${operation.relativePath}") }
                         val file = scanByPath[operation.relativePath] ?: run { failed++; continue }
-                        val uri = file.documentUri ?: run { failed++; continue }
+                        val uri = file.documentUri?.let(Uri::parse) ?: run { failed++; continue }
+                        val root = sourcesByAlias[operation.relativePath.substringBefore('/')]
+                        if (root == null || root.sourceId != file.sourceId || uri.authority != Uri.parse(root.uri).authority ||
+                            DocumentsContract.getTreeDocumentId(uri) != DocumentsContract.getTreeDocumentId(Uri.parse(root.uri))) {
+                            failed++
+                            continue
+                        }
                         if (!metadataStillMatches(uri, file.size, file.modifiedMillis)) { failed++; continue }
-                        val previous = database.record(taskKey, operation.relativePath)
-                        val remoteExists = listing.value.files.any { it.relativePath == operation.relativePath }
+                        val previous = database.record(taskKey, file.sourceId, operation.relativePath)
+                        val remoteExists = operation.relativePath in remotePaths
+                        if (remoteExists && previous == null) { failed++; continue }
                         if (previous != null && remoteExists) {
                             when (val hashCheck = remote.remoteHashMatches(config, operation.relativePath, previous.sha256)) {
                                 is SmbResult.Success -> if (!hashCheck.value) { failed++; continue }
@@ -89,7 +98,7 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
                             metadataStillMatches(uri, file.size, file.modifiedMillis)
                         }) {
                             is SmbResult.Success -> {
-                                database.markSynced(taskKey, operation.relativePath, file.size, file.modifiedMillis, result.value.sha256)
+                                database.markSynced(taskKey, file.sourceId, operation.relativePath, file.size, file.modifiedMillis, result.value.sha256)
                                 uploaded++
                                 sent += result.value.size
                             }
@@ -98,9 +107,14 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
                     }
                     PlannedAction.QUARANTINE -> {
                         withContext(Dispatchers.Main.immediate) { onProgress("移入回收站：${operation.relativePath}") }
-                        val record = taskRecords.firstOrNull { it.relativePath == operation.relativePath }
-                        when (remote.quarantine(config, operation.relativePath, runId, record?.sha256)) {
-                            is SmbResult.Success -> { quarantined++; database.removeSynced(taskKey, operation.relativePath) }
+                        val source = sourcesByAlias[operation.relativePath.substringBefore('/')] ?: run { failed++; continue }
+                        val record = database.record(taskKey, source.sourceId, operation.relativePath)
+                        if (record?.sha256.isNullOrBlank()) { failed++; continue }
+                        when (remote.quarantine(config, operation.relativePath, runId, record.sha256)) {
+                            is SmbResult.Success -> {
+                                database.removeSynced(taskKey, source.sourceId, operation.relativePath)
+                                quarantined++
+                            }
                             is SmbResult.Failure -> failed++
                         }
                     }
@@ -120,11 +134,10 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
         }
     }
 
-    private fun planSync(scan: SourceScanResult, records: List<SyncedRecord>, listing: RemoteListing) =
+    private fun planSync(taskKey: String, scan: SyncSnapshot, records: List<SyncedRecord>, listing: RemoteListing) =
         SyncPlanning.plan(
-            scannedFiles = scan.files.map { PlannerFile(it.relativePath, it.size, it.modifiedMillis) },
-            scanComplete = scan.complete,
-            sourceAliases = scan.sourceAliases,
+            taskKey = taskKey,
+            scan = scan,
             taskRecords = records,
             remoteFiles = listing.files.map { RemoteFile(it.relativePath, it.size) },
             rootExists = listing.rootExists

@@ -4,6 +4,8 @@ import mirujam.mirusync.domain.SyncPlan
 
 data class SyncPreviewResult(
     val plan: SyncPlan,
+    val taskKey: String,
+    val sources: Set<SourceRoot>,
     val bulkDeleteThreshold: Int,
     val targetWillBeCreated: Boolean
 ) {

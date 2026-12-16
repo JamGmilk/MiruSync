@@ -174,8 +174,11 @@ fun MiruSyncScreen(
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(source.alias, fontWeight = FontWeight.SemiBold)
                                     Text(source.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (!source.hasReadPermission) {
+                                        Text("需要重新授权，请通过添加文件夹选择原目录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                    }
                                 }
-                                IconButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.RemoveSource(source.uri)) }) {
+                                IconButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.RemoveSource(source.sourceId)) }) {
                                     Icon(Icons.Filled.DeleteOutline, contentDescription = "移除 ${source.alias}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }

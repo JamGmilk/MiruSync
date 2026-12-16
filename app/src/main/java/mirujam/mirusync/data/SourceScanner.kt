@@ -16,9 +16,7 @@ data class SourceScanResult(
     val files: List<SourceDocument>,
     val complete: Boolean,
     val errors: List<String>,
-    val visitedDirectories: Int,
-    val sourceAliases: Set<String> = emptySet(),
-    val sourceUris: Set<Uri> = emptySet()
+    val visitedDirectories: Int
 )
 
 class SourceScanner(private val resolver: ContentResolver) {

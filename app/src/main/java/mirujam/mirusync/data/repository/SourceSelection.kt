@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,7 +17,7 @@ internal class SourceSelection(
     private val resolver: ContentResolver,
     private val settings: LocalSettingsDataSource
 ) {
-    suspend fun addSource(uriString: String, current: List<SourceRoot>): RepositoryResult<SourceRoot> = try {
+    suspend fun addSource(uriString: String, current: List<SourceRoot>): RepositoryResult<List<SourceRoot>> = try {
         addTree(Uri.parse(uriString), current)
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -26,29 +27,41 @@ internal class SourceSelection(
         invalid("无法校验或保存来源目录，请重新选择")
     }
 
-    private suspend fun addTree(uri: Uri, current: List<SourceRoot>): RepositoryResult<SourceRoot> {
+    private suspend fun addTree(uri: Uri, current: List<SourceRoot>): RepositoryResult<List<SourceRoot>> {
         val uriString = uri.toString()
-        if (current.any { it.uri == uriString }) {
-            return invalid("这个文件夹已经添加")
-        }
-
-        val label = uri.lastPathSegment?.substringAfterLast(':')?.ifBlank { "所选文件夹" } ?: "所选文件夹"
-        val alias = label.replace(Regex("[^\\p{L}\\p{N}_-]"), "_").ifBlank { "来源${current.size + 1}" }
-        if (current.any { it.alias.equals(alias, ignoreCase = true) }) {
-            return invalid("目录别名重复，请先移除同名目录")
-        }
+        val existing = current.find { it.uri == uriString }
+        if (existing?.hasReadPermission == true) return invalid("这个文件夹已经添加")
 
         val selected = treeDocument(uri)
-        val existing = current.map { PersistedSource(Uri.parse(it.uri), it.alias, it.label) }
-        for (source in existing) {
-            if (source.uri.authority != uri.authority) continue
-            val other = treeDocument(source.uri)
-            if (DocumentsContract.getTreeDocumentId(source.uri) == DocumentsContract.getTreeDocumentId(uri)) {
+        val selectedId = DocumentsContract.getTreeDocumentId(uri)
+        for (source in current) {
+            if (source.uri == uriString) continue
+            val otherUri = Uri.parse(source.uri)
+            if (otherUri.authority != uri.authority) continue
+            if (DocumentsContract.getTreeDocumentId(otherUri) == selectedId) {
                 return invalid("这个文件夹已经添加")
             }
-            if (DocumentsContract.isChildDocument(resolver, other, selected) ||
-                DocumentsContract.isChildDocument(resolver, selected, other)
+            val other = treeDocument(otherUri)
+            if (DocumentsContract.isChildDocument(resolver, selected, other) ||
+                containsSelected(other, selected, source.hasReadPermission)
             ) return invalid("所选目录与已有来源存在父子包含关系，不能重复映射")
+        }
+
+        val updated = if (existing == null) {
+            val label = uri.lastPathSegment?.substringAfterLast(':')?.ifBlank { "所选文件夹" } ?: "所选文件夹"
+            val alias = label.replace(Regex("[^\\p{L}\\p{N}_-]"), "_").ifBlank { "来源${current.size + 1}" }
+            if (current.any { it.alias.equals(alias, ignoreCase = true) }) {
+                return invalid("目录别名重复，请先移除同名目录")
+            }
+            current + SourceRoot(
+                uri = uriString,
+                alias = alias,
+                label = label,
+                sourceId = UUID.randomUUID().toString(),
+                hasReadPermission = true
+            )
+        } else {
+            current.map { if (it.uri == uriString) it.copy(hasReadPermission = true) else it }
         }
 
         // Validate under the picker grant before taking any persistent permission.
@@ -59,12 +72,26 @@ internal class SourceSelection(
         var saved = false
         try {
             currentCoroutineContext().ensureActive()
-            settings.saveSources(existing + PersistedSource(uri, alias, label))
+            settings.saveSources(updated)
             saved = true
-            return RepositoryResult.Success(SourceRoot(uriString, alias, label))
+            return RepositoryResult.Success(updated)
         } finally {
-            if (!saved && !alreadyGranted) resolver.releasePersistableUriPermission(uri, read)
+            if (!saved && !alreadyGranted) {
+                try {
+                    resolver.releasePersistableUriPermission(uri, read)
+                } catch (_: SecurityException) {
+                    // The provider may already have revoked the grant.
+                }
+            }
         }
+    }
+
+    private fun containsSelected(parent: Uri, selected: Uri, hasReadPermission: Boolean): Boolean = try {
+        DocumentsContract.isChildDocument(resolver, parent, selected)
+    } catch (denied: SecurityException) {
+        if (hasReadPermission) throw denied
+        // The unavailable tree cannot be queried as a parent.
+        false
     }
 
     private fun treeDocument(uri: Uri) = DocumentsContract.buildDocumentUriUsingTree(
