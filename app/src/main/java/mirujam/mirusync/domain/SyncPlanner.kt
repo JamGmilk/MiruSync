@@ -6,56 +6,99 @@ fun taskKey(host: String, port: String, share: String, root: String): String =
 
 /** Previously verified object owned by this task. Remote-only entries never appear here. */
 data class SyncedRecord(val relativePath: String, val size: Long?, val modifiedMillis: Long?, val sha256: String?, val sourceId: String)
-data class ScannedFile(val relativePath: String, val size: Long?, val modifiedMillis: Long?)
+interface LocalFileMetadata {
+    val relativePath: String
+    val size: Long?
+    val modifiedMillis: Long?
+}
 data class RemoteFile(val relativePath: String, val size: Long?, val directory: Boolean = false)
 
 enum class PlannedAction { UPLOAD, SKIP, QUARANTINE, CONFLICT }
 data class PlannedOperation(val relativePath: String, val action: PlannedAction, val reason: String)
 data class SyncPlan(val operations: List<PlannedOperation>, val scanComplete: Boolean) {
-    val uploads get() = operations.count { it.action == PlannedAction.UPLOAD }
-    val skips get() = operations.count { it.action == PlannedAction.SKIP }
-    val quarantines get() = operations.count { it.action == PlannedAction.QUARANTINE }
+    val uploads = operations.count { it.action == PlannedAction.UPLOAD }
+    val skips = operations.count { it.action == PlannedAction.SKIP }
+    val quarantines = operations.count { it.action == PlannedAction.QUARANTINE }
 }
 
 /** Pure conservative metadata planner. It never schedules remote-only entries for deletion. */
 object SyncPlanner {
     fun plan(
-        scannedFiles: List<ScannedFile>,
+        scannedFiles: List<LocalFileMetadata>,
         scanComplete: Boolean,
         previousRecords: List<SyncedRecord>,
         remoteFiles: List<RemoteFile>,
         sourceAvailable: Boolean = true,
         localDirectories: List<String> = emptyList()
     ): SyncPlan {
-        val localPaths = scannedFiles.map { it.relativePath } + localDirectories
-        val normalizedRemote = remoteFiles.mapNotNull { entry -> normalize(entry.relativePath)?.let { it to entry } }
-        val prefixes = mutableMapOf<String, String>()
-        val conflictKeys = hashSetOf<String>()
-        for (raw in localPaths + remoteFiles.map { it.relativePath }) {
-            val path = normalize(raw) ?: continue
-            var prefix = ""
-            for (part in path.split('/')) {
-                prefix = if (prefix.isEmpty()) part else "$prefix/$part"
-                val key = prefix.lowercase()
-                val previous = prefixes.putIfAbsent(key, prefix)
-                if (previous != null && previous != prefix) conflictKeys += key
+        val prefixes = HashMap<String, String>()
+        val conflictKeys = HashSet<String>()
+        val localKeys = HashSet<String>()
+        val localFileKeys = HashSet<String>()
+        val remoteDirectoryKeys = HashSet<String>()
+        val localDirectoryKeys = HashSet<String>()
+        val remoteKeys = HashSet<String>()
+        val remoteByPath = HashMap<String, RemoteFile>()
+        var validPaths = true
+
+        fun register(path: String, key: String, local: Boolean) {
+            val previous = prefixes.putIfAbsent(key, path)
+            if (previous != null && previous != path) conflictKeys += key
+            var slash = path.lastIndexOf('/')
+            while (slash >= 0) {
+                val parent = path.substring(0, slash)
+                val parentKey = parent.lowercase()
+                val knownDirectory = !(if (local) localDirectoryKeys else remoteDirectoryKeys).add(parentKey)
+                val prior = prefixes.putIfAbsent(parentKey, parent)
+                if (prior != null && prior != parent) conflictKeys += parentKey
+                // An exact known prefix already registered its ancestors. For local paths,
+                // also make sure those ancestors were previously registered as local directories.
+                if (prior == parent && knownDirectory) break
+                slash = path.lastIndexOf('/', slash - 1)
             }
         }
-        for (entries in listOf(localPaths, normalizedRemote.map { it.first })) {
-            entries.groupingBy { it.lowercase() }.eachCount().filterValues { it > 1 }.keys.let(conflictKeys::addAll)
-        }
-        val localFiles = scannedFiles.mapNotNull { normalize(it.relativePath)?.lowercase() }.toHashSet()
-        val localDirs = localDirectories.mapNotNull { normalize(it)?.lowercase() }.toHashSet()
-        val requiredDirectories = localPaths.mapNotNull(::normalize).flatMap { path ->
-            generateSequence(path.substringBeforeLast('/', "")) { it.substringBeforeLast('/', "") }
-                .takeWhile { it.isNotEmpty() }.map { it.lowercase() }.toList()
-        }.toHashSet()
-        for ((path, remote) in normalizedRemote) {
+
+        fun localPath(raw: String, directory: Boolean): String? {
+            val path = normalize(raw)
+            if (path == null) {
+                validPaths = false
+                return null
+            }
             val key = path.lowercase()
-            if ((remote.directory && key in localFiles) || (!remote.directory && key in localDirs)) conflictKeys += key
-            if (!remote.directory && key in requiredDirectories) conflictKeys += key
+            if (!localKeys.add(key)) conflictKeys += key
+            if (directory) localDirectoryKeys += key else localFileKeys += key
+            register(path, key, local = true)
+            return path
         }
+
+        val filePaths = scannedFiles.map { localPath(it.relativePath, directory = false) }
+        val directoryPaths = localDirectories.map { localPath(it, directory = true) }
+        for (key in localFileKeys) if (key in localDirectoryKeys) conflictKeys += key
+        val remotePaths = ArrayList<String>(remoteFiles.size)
+        for (entry in remoteFiles) {
+            val path = normalize(entry.relativePath)
+            if (path == null) {
+                validPaths = false
+                continue
+            }
+            val key = path.lowercase()
+            register(path, key, local = false)
+            if (!remoteKeys.add(key) || (entry.directory && key in localFileKeys) ||
+                (!entry.directory && key in localDirectoryKeys)) conflictKeys += key
+            remotePaths += path
+            if (!entry.directory) remoteByPath[path] = entry
+        }
+        for (path in remoteByPath.keys) if (path.lowercase() in remoteDirectoryKeys) conflictKeys += path.lowercase()
+        val records = HashMap<String, SyncedRecord>()
+        for (record in previousRecords) {
+            val path = normalize(record.relativePath) ?: continue
+            val key = path.lowercase()
+            if (records.putIfAbsent(path, record) != null ||
+                (key in localFileKeys && prefixes[key] != path)) conflictKeys += key
+        }
+
         fun conflicts(path: String): Boolean {
+            if (conflictKeys.isEmpty()) return false
             var key = path.lowercase()
             while (key.isNotEmpty()) {
                 if (key in conflictKeys) return true
@@ -63,23 +106,23 @@ object SyncPlanner {
             }
             return false
         }
-        val operations = mutableListOf<PlannedOperation>()
-        val reported = hashSetOf<String>()
+        val operations = ArrayList<PlannedOperation>(scannedFiles.size)
+        val reported = HashSet<String>()
         fun report(path: String) {
             if (reported.add(path)) operations += PlannedOperation(path, PlannedAction.CONFLICT, "目标路径存在大小写、重名或类型冲突")
         }
-        val paths = mutableSetOf<String>()
-        var safeForDeletion = scanComplete && sourceAvailable && conflictKeys.isEmpty() &&
-            normalizedRemote.size == remoteFiles.size && localPaths.all { normalize(it) != null }
-        (localPaths + normalizedRemote.map { it.first }).filter(::conflicts).forEach(::report)
-        val remoteByPath = normalizedRemote.filter { !it.second.directory && !conflicts(it.first) }.toMap()
-        val records = previousRecords.mapNotNull { record -> normalize(record.relativePath)?.let { it to record } }.toMap()
-        for (file in scannedFiles) {
-            val path = normalize(file.relativePath) ?: run {
+        if (conflictKeys.isNotEmpty()) {
+            for (path in filePaths) if (path != null && conflicts(path)) report(path)
+            for (path in directoryPaths) if (path != null && conflicts(path)) report(path)
+            for (path in remotePaths) if (conflicts(path)) report(path)
+        }
+        val safeForDeletion = scanComplete && sourceAvailable && validPaths && conflictKeys.isEmpty()
+        val paths = if (safeForDeletion && records.isNotEmpty()) filePaths.toHashSet() else emptySet()
+        for ((index, file) in scannedFiles.withIndex()) {
+            val path = filePaths[index] ?: run {
                 report(file.relativePath)
                 continue
             }
-            paths += path
             if (conflicts(path)) continue
             val previous = records[path]
             val remote = remoteByPath[path]
@@ -113,9 +156,22 @@ object SyncPlanner {
     }
 
     fun normalize(path: String): String? {
-        if (path.isBlank() || path.startsWith('/') || path.startsWith('\\') || '\u0000' in path) return null
-        val components = path.replace('\\', '/').split('/')
-        if (components.any { it.isBlank() || it == "." || it == ".." || ':' in it }) return null
-        return components.joinToString("/")
+        if (path.isEmpty() || path[0] == '/' || path[0] == '\\') return null
+        val normalized = path.replace('\\', '/')
+        var start = 0
+        var hasContent = false
+        for (index in 0..normalized.length) {
+            if (index == normalized.length || normalized[index] == '/') {
+                if (!hasContent || (normalized[start] == '.' &&
+                        (index - start == 1 || (index - start == 2 && normalized[start + 1] == '.')))) return null
+                start = index + 1
+                hasContent = false
+            } else {
+                val char = normalized[index]
+                if (char == ':' || char == '\u0000') return null
+                if (!char.isWhitespace()) hasContent = true
+            }
+        }
+        return normalized
     }
 }

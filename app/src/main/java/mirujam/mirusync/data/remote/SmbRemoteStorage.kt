@@ -14,6 +14,7 @@ import com.hierynomus.msfscc.fileinformation.FileStandardInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.hierynomus.mssmb2.SMB2ShareAccess
+import mirujam.mirusync.domain.RemoteFile
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig as SmbjConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
@@ -30,8 +31,8 @@ import java.util.EnumSet
 import java.util.concurrent.TimeUnit
 
 data class SmbConfig(val host: String, val port: Int, val share: String, val username: String, val domain: String, val password: CharArray, val root: String)
-data class RemoteEntry(val relativePath: String, val size: Long?, val directory: Boolean = false)
-data class RemoteListing(val files: List<RemoteEntry>, val rootExists: Boolean)
+
+data class RemoteListing(val files: List<RemoteFile>, val rootExists: Boolean)
 data class UploadedFile(val size: Long, val sha256: String)
 sealed class SmbResult<out T> {
     data class Success<T>(val value: T) : SmbResult<T>()
@@ -53,7 +54,7 @@ class SmbRemoteStorage {
     suspend fun listFiles(config: SmbConfig): SmbResult<RemoteListing> = withShare(config) { share ->
         val root = config.root.toSmbPath()
         if (!share.folderExists(root)) return@withShare SmbResult.Success(RemoteListing(emptyList(), false))
-        val files = mutableListOf<RemoteEntry>()
+        val files = mutableListOf<RemoteFile>()
         val pending = ArrayDeque<Pair<String, String>>()
         pending.add(root to "")
         while (pending.isNotEmpty()) {
@@ -67,9 +68,9 @@ class SmbRemoteStorage {
                 val childRelative = if (relative.isEmpty()) name else "$relative/$name"
                 val childRemote = "$remotePath\\$name"
                 if ((entry.fileAttributes and 0x10L) != 0L) {
-                    files += RemoteEntry(childRelative, null, directory = true)
+                    files += RemoteFile(childRelative, null, directory = true)
                     pending.add(childRemote to childRelative)
-                } else files += RemoteEntry(childRelative, entry.endOfFile)
+                } else files += RemoteFile(childRelative, entry.endOfFile)
             }
         }
         SmbResult.Success(RemoteListing(files, true))

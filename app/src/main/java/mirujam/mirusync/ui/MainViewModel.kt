@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -18,6 +19,7 @@ import mirujam.mirusync.domain.SyncRepository
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
+import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
 import mirujam.mirusync.domain.model.SyncPreviewResult
 import mirujam.mirusync.domain.taskKey
@@ -129,17 +131,24 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     private fun scan() = run(Operation.SCANNING, "扫描未完成；请检查文件夹授权后重试") {
         invalidatePlan(clearScan = true)
         mutable.update { it.copy(scanProgress = "正在准备扫描…", scan = null, preview = null, syncStatus = null) }
-        val result = repository.scan { progress -> mutable.update { it.copy(scanProgress = progress) } }
+        val result = repository.scan { progress -> mutable.update { it.copy(scanProgress = progress.displayText()) } }
         currentCoroutineContext().ensureActive()
         snapshot = result.takeIf { it.complete }
-        val summary = SourceScanUiState(
-            fileCount = result.files.size,
-            sample = result.files.take(8).map { ScannedFileUiModel(it.relativePath, it.size) },
-            knownBytes = result.files.sumOf { it.size ?: 0L },
-            unknownSizes = result.files.count { it.size == null },
-            complete = result.complete, errors = result.errors, visitedDirectories = result.visitedDirectories
-        )
+        val summary = withContext(Dispatchers.Default) { result.toScanUiState() }
         mutable.update { it.copy(sources = result.sources, scan = summary) }
+    }
+
+    private fun SyncSnapshot.toScanUiState(): SourceScanUiState {
+        var bytes = 0L
+        var unknown = 0
+        for (file in files) if (file.size == null) unknown++ else bytes += file.size
+        return SourceScanUiState(
+            fileCount = files.size,
+            sample = files.take(8).map { ScannedFileUiModel(it.relativePath, it.size) },
+            knownBytes = bytes,
+            unknownSizes = unknown,
+            complete = complete, errors = errors, visitedDirectories = visitedDirectories
+        )
     }
 
     private fun invalidatePlan(clearScan: Boolean) {
@@ -173,10 +182,11 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             current.settings.connect(current.password) { connection ->
                 val result = repository.preview(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot))
                 currentCoroutineContext().ensureActive()
+                val summary = if (result is RepositoryResult.Success) withContext(Dispatchers.Default) { result.value.toUiState() } else null
                 if (result is RepositoryResult.Success) pendingPlan = result.value
                 mutable.update {
                     when (result) {
-                        is RepositoryResult.Success -> it.copy(preview = result.value.toUiState(), syncStatus = null)
+                        is RepositoryResult.Success -> it.copy(preview = summary, syncStatus = null)
                         is RepositoryResult.Failure -> it.copy(message = result.message, syncStatus = null)
                     }
                 }
@@ -199,7 +209,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         run(Operation.EXECUTING, "同步失败，请重新扫描") {
             current.settings.connect(current.password) { connection ->
                 val result = repository.execute(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot), plan, approved) { status ->
-                    mutable.update { it.copy(syncStatus = status) }
+                    mutable.update { it.copy(syncStatus = status.displayText()) }
                 }
                 when (result) {
                     is RepositoryResult.Success -> with(result.value) {
@@ -234,4 +244,11 @@ private fun SyncPreviewResult.toUiState() = SyncPreviewUiState(
 private suspend fun ServerSettings.connect(password: String, block: suspend (ServerConnection) -> Unit) {
     val connection = ServerConnection(host, port, share, username, domain, password.toCharArray(), remoteRoot)
     try { block(connection) } finally { connection.password.fill('\u0000') }
+}
+
+private fun SyncProgress.displayText() = when (this) {
+    is SyncProgress.Scanning -> "$sourceAlias：已发现 $files 个文件，遍历 $directories 个目录"
+    SyncProgress.ListingRemote -> "正在读取远端清单"
+    is SyncProgress.Uploading -> "正在处理上传 $current/$total"
+    is SyncProgress.Quarantining -> "正在处理移入回收站 $current/$total"
 }

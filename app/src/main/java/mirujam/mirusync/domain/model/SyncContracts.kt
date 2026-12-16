@@ -1,14 +1,16 @@
 package mirujam.mirusync.domain.model
 
+import mirujam.mirusync.domain.LocalFileMetadata
+
 /** Application boundary for a completed or incomplete source enumeration. */
 data class SyncFile(
-    val relativePath: String,
-    val size: Long?,
-    val modifiedMillis: Long?,
+    override val relativePath: String,
+    override val size: Long?,
+    override val modifiedMillis: Long?,
     val documentUri: String?,
     val sourceId: String,
     val documentId: String?
-)
+) : LocalFileMetadata
 
 data class SyncSnapshot(
     val files: List<SyncFile>,

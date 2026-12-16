@@ -23,6 +23,7 @@ import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
 import mirujam.mirusync.domain.model.SyncExecutionResult
 import mirujam.mirusync.domain.model.SyncPreviewResult
+import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
 
 class AndroidSyncRepository(context: Context) : SyncRepository {
@@ -90,7 +91,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         }
     }
 
-    override suspend fun scan(onProgress: suspend (String) -> Unit): SyncSnapshot =
+    override suspend fun scan(onProgress: (SyncProgress) -> Unit): SyncSnapshot =
         withContext(Dispatchers.IO) {
             configMutex.withLock {
                 pendingPreview = null
@@ -101,7 +102,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     private fun stillGranted(source: SourceRoot): Boolean = appContext.contentResolver.persistedUriPermissions
         .any { it.isReadPermission && it.uri == Uri.parse(source.uri) }
 
-    private suspend fun scanLocked(key: String, onProgress: suspend (String) -> Unit): SyncSnapshot =
+    private suspend fun scanLocked(key: String, onProgress: (SyncProgress) -> Unit): SyncSnapshot =
         scanCoordinator.scan(key, currentSources(), configRevision, ::stillGranted, onProgress)
 
     private fun matchesConfiguration(scan: SyncSnapshot, key: String, connection: ServerConnection): Boolean {
@@ -140,7 +141,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         }
     }
 
-    override suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: SyncPreviewResult, approveBulkDeletes: Boolean, onProgress: suspend (String) -> Unit): RepositoryResult<SyncExecutionResult> {
+    override suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: SyncPreviewResult, approveBulkDeletes: Boolean, onProgress: (SyncProgress) -> Unit): RepositoryResult<SyncExecutionResult> {
         return executionGate.tryExecute(connection.password) {
             val config = connection.toSmbConfig()
             try {
@@ -167,9 +168,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
                             onProgress = onProgress,
                             canWrite = { matchesConfiguration(active, taskKey, connection) },
                             refreshQuarantine = { refresh() }
-                        ).map {
-                            SyncExecutionResult(it.runId, it.uploaded, it.skipped, it.quarantined, it.failed, it.bytesSent)
-                        }
+                        ).toRepositoryResult()
                     }
                 }
             } finally {

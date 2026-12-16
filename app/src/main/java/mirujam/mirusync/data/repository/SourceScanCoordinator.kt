@@ -8,13 +8,14 @@ import mirujam.mirusync.data.ScanStore
 import mirujam.mirusync.data.SourceScanner
 import mirujam.mirusync.domain.model.SourceRoot
 import mirujam.mirusync.domain.model.SyncFile
+import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
 
 /** Called with configuration locked; never calls back into a locking repository method. */
 internal class SourceScanCoordinator(private val scanner: SourceScanner, private val store: ScanStore) {
     suspend fun scan(
         task: String, sources: List<SourceRoot>, revision: Long,
-        stillGranted: (SourceRoot) -> Boolean, onProgress: suspend (String) -> Unit
+        stillGranted: (SourceRoot) -> Boolean, onProgress: (SyncProgress) -> Unit
     ): SyncSnapshot {
         store.prepare(task, sources)
         val ids = linkedMapOf<String, String>()
@@ -29,7 +30,7 @@ internal class SourceScanCoordinator(private val scanner: SourceScanner, private
                     listOf("需要重新授权，请重新选择原目录")
                 } else {
                     val result = scanner.scan(Uri.parse(source.uri), { store.append(id, it) }) { count, directories ->
-                        onProgress("${source.alias}：已发现 $count 个文件，遍历 $directories 个目录")
+                        onProgress(SyncProgress.Scanning(source.alias, count, directories))
                     }
                     visited += result.visitedDirectories
                     result.errors + if (stillGranted(source)) emptyList() else listOf("读取授权已失效")

@@ -19,11 +19,10 @@ object SyncPlanning {
         fun matchesSource(id: String, path: String) = '/' in path && roots[id]?.alias == path.substringBefore('/')
         val records = taskRecords.filter { matchesSource(it.sourceId, it.relativePath) }
         if (!rootExists && records.isNotEmpty()) return null
-        val files = scan.files.map {
-            require(matchesSource(it.sourceId, it.relativePath))
-            ScannedFile(it.relativePath, it.size, it.modifiedMillis)
+        for (file in scan.files) {
+            require(matchesSource(file.sourceId, file.relativePath))
         }
-        val plan = SyncPlanner.plan(files, scan.complete && scan.errors.isEmpty(), records, remoteFiles,
+        val plan = SyncPlanner.plan(scan.files, scan.complete && scan.errors.isEmpty(), records, remoteFiles,
             sourceAvailable = roots.values.all { it.hasReadPermission }, localDirectories = scan.directories.map { it.relativePath })
         return SyncPreviewResult(
             plan = plan,
