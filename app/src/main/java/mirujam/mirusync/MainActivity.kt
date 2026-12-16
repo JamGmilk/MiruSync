@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import mirujam.mirusync.ui.MiruSyncScreen
 import mirujam.mirusync.ui.MainAction
 import mirujam.mirusync.ui.MainViewModel
 import mirujam.mirusync.ui.theme.MiruSyncTheme

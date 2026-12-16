@@ -28,8 +28,10 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     private val mutable = MutableStateFlow(MainUiState())
     val state = mutable.asStateFlow()
     private var work: Job? = null
-    private var snapshot: SyncSnapshot? = null
-    private var pendingPlan: SyncPreviewResult? = null
+    private data class PreparedPreview(val snapshot: SyncSnapshot, val plan: SyncPreviewResult)
+
+    private var scannedSnapshot: SyncSnapshot? = null
+    private var preparedPreview: PreparedPreview? = null
 
     init { load() }
 
@@ -40,37 +42,48 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             current.operation == Operation.LOAD_FAILED -> if (action == MainAction.RetryLoad) load()
             !current.idle -> if (action == MainAction.CancelOperation &&
                 (current.syncBusy || current.operation == Operation.SCANNING)) work?.cancel()
-            current.confirmation != Confirmation.NONE -> when (action) {
-                MainAction.DismissExecutionConfirmation -> {
-                    invalidatePlan(clearScan = false)
-                    mutable.update { it.copy(confirmation = Confirmation.NONE, password = "") }
-                }
-                MainAction.ConfirmExecution -> confirm(current)
-                else -> Unit
+            current.confirmation != Confirmation.NONE -> handleConfirmation(action, current)
+            current.editor != null -> handleEditor(action, current.editor, current.password)
+            else -> handleHome(action, current)
+        }
+    }
+
+    private fun handleConfirmation(action: MainAction, current: MainUiState) {
+        when (action) {
+            MainAction.DismissExecutionConfirmation -> {
+                clearPreparedSync()
+                mutable.update { it.copy(confirmation = Confirmation.NONE, password = "", syncStatus = "已取消确认，请重新扫描并预览") }
             }
-            action is MainAction.UpdatePassword -> mutable.update { it.copy(password = action.password) }
-            current.editor != null -> when (action) {
-                is MainAction.UpdateDraft -> mutable.update { it.copy(editor = action.draft, connectionStatus = null) }
-                MainAction.DismissServerDialog -> mutable.update { it.copy(editor = null, password = "", connectionStatus = null) }
-                MainAction.SaveDraft -> save(current.editor)
-                MainAction.TestConnection -> if (hasPassword(current)) test(current.editor, current.password)
-                else -> Unit
+            MainAction.ConfirmExecution -> confirm(current)
+            else -> Unit
+        }
+    }
+
+    private fun handleEditor(action: MainAction, draft: ServerSettings, password: String) {
+        when (action) {
+            is MainAction.UpdateDraft -> mutable.update { it.copy(editor = action.draft, connectionStatus = null) }
+            is MainAction.UpdatePassword -> mutable.update { it.copy(password = action.password, connectionStatus = null) }
+            MainAction.DismissServerDialog -> mutable.update { it.copy(editor = null, password = "", connectionStatus = null) }
+            MainAction.SaveDraft -> save(draft)
+            MainAction.TestConnection -> if (hasPassword(password)) test(draft, password)
+            else -> Unit
+        }
+    }
+
+    private fun handleHome(action: MainAction, current: MainUiState) {
+        when (action) {
+            MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
+            is MainAction.UpdatePassword -> if (current.scan?.complete == true) mutable.update { it.copy(password = action.password) }
+            is MainAction.SourcePicked -> add(action.uri)
+            is MainAction.RemoveSource -> if (current.sources.any { it.sourceId == action.sourceId }) {
+                run(Operation.SAVING, "移除来源失败，请重试") { replaceSources(repository.removeSource(action.sourceId)) }
             }
-            else -> when (action) {
-                MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
-                is MainAction.SourcePicked -> add(action.uri)
-                is MainAction.RemoveSource -> if (current.sources.any { it.sourceId == action.sourceId }) {
-                    run(Operation.SAVING, "移除来源失败，请重试") {
-                        replaceSources(repository.removeSource(action.sourceId))
-                    }
-                }
-                MainAction.Scan -> if (current.sources.isNotEmpty()) scan()
-                MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current)) preview(current)
-                MainAction.Execute -> if (current.preview != null && hasPassword(current)) {
-                    mutable.update { it.copy(confirmation = Confirmation.EXECUTION) }
-                }
-                else -> Unit
+            MainAction.Scan -> if (current.sources.isNotEmpty()) scan()
+            MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current.password)) preview(current)
+            MainAction.Execute -> if (preparedPreview != null && hasPassword(current.password)) {
+                mutable.update { it.copy(confirmation = Confirmation.EXECUTION) }
             }
+            else -> Unit
         }
     }
 
@@ -78,20 +91,21 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     private fun run(operation: Operation, failure: String, block: suspend () -> Unit) {
         mutable.update { it.copy(operation = operation, message = null) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            var nextOperation = Operation.IDLE
             try {
                 block()
             } catch (cancelled: CancellationException) {
-                if (operation == Operation.PREVIEWING || operation == Operation.SCANNING) invalidatePlan(clearScan = true)
+                if (operation == Operation.PREVIEWING || operation == Operation.SCANNING) clearPreparedSync()
                 if (operation == Operation.EXECUTING) withContext(NonCancellable) { refreshRun() }
                 mutable.update { it.copy(syncStatus = "操作已取消；已完成文件保留") }
                 throw cancelled
             } catch (_: Exception) {
-                if (operation == Operation.PREVIEWING || operation == Operation.EXECUTING) invalidatePlan(clearScan = true)
+                if (operation == Operation.PREVIEWING || operation == Operation.EXECUTING) clearPreparedSync()
+                if (operation == Operation.LOADING) nextOperation = Operation.LOAD_FAILED
                 mutable.update { it.copy(message = failure, syncStatus = null) }
             } finally {
                 mutable.update {
-                    val loadFailed = operation == Operation.LOADING && it.message != null
-                    it.copy(operation = if (loadFailed) Operation.LOAD_FAILED else Operation.IDLE, password = "", confirmation = Confirmation.NONE)
+                    it.copy(operation = nextOperation, password = "", confirmation = Confirmation.NONE)
                 }
             }
         }
@@ -109,9 +123,9 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     private fun save(draft: ServerSettings) = run(Operation.SAVING, "保存服务器设置失败，请重试") {
         val settings = draft.copy(port = draft.port.ifBlank { "445" })
         repository.saveServerSettings(settings)
-        invalidatePlan(clearScan = true)
+        clearPreparedSync()
         mutable.update {
-            it.copy(settings = settings, editor = null, scan = null, preview = null, syncStatus = null, connectionStatus = null, lastRun = null)
+            it.copy(settings = settings, editor = null, syncStatus = null, connectionStatus = null, lastRun = null)
         }
         refreshRun()
     }
@@ -124,17 +138,17 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     }
 
     private fun replaceSources(sources: List<SourceRoot>) {
-        invalidatePlan(clearScan = true)
-        mutable.update { it.copy(sources = sources, scan = null, preview = null, syncStatus = null) }
+        clearPreparedSync()
+        mutable.update { it.copy(sources = sources, syncStatus = null) }
     }
 
     private fun scan() = run(Operation.SCANNING, "扫描未完成；请检查文件夹授权后重试") {
-        invalidatePlan(clearScan = true)
-        mutable.update { it.copy(scanProgress = "正在准备扫描…", scan = null, preview = null, syncStatus = null) }
+        clearPreparedSync()
+        mutable.update { it.copy(scanProgress = "正在准备扫描…", syncStatus = null) }
         val result = repository.scan { progress -> mutable.update { it.copy(scanProgress = progress.displayText()) } }
         currentCoroutineContext().ensureActive()
-        snapshot = result.takeIf { it.complete }
         val summary = withContext(Dispatchers.Default) { result.toScanUiState() }
+        scannedSnapshot = result.takeIf { it.complete }
         mutable.update { it.copy(sources = result.sources, scan = summary) }
     }
 
@@ -151,14 +165,14 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         )
     }
 
-    private fun invalidatePlan(clearScan: Boolean) {
-        pendingPlan = null
-        if (clearScan) snapshot = null
-        mutable.update { it.copy(preview = null, scan = if (clearScan) null else it.scan) }
+    private fun clearPreparedSync() {
+        preparedPreview = null
+        scannedSnapshot = null
+        mutable.update { it.copy(preview = null, scan = null) }
     }
 
-    private fun hasPassword(current: MainUiState): Boolean {
-        if (current.password.isNotBlank()) return true
+    private fun hasPassword(password: String): Boolean {
+        if (password.isNotBlank()) return true
         mutable.update { it.copy(message = "请先输入服务器密码") }
         return false
     }
@@ -167,27 +181,32 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         mutable.update { it.copy(connectionStatus = null) }
         settings.connect(password) { connection ->
             val status = when (val result = repository.testConnection(connection)) {
-                is RepositoryResult.Success -> result.value
-                is RepositoryResult.Failure -> result.message
+                is RepositoryResult.Success -> ConnectionStatus(result.value, succeeded = true)
+                is RepositoryResult.Failure -> ConnectionStatus(result.message, succeeded = false)
             }
             mutable.update { it.copy(connectionStatus = status) }
         }
     }
 
     private fun preview(current: MainUiState) {
-        val scan = snapshot ?: return
-        invalidatePlan(clearScan = false)
+        val scan = preparedPreview?.snapshot ?: scannedSnapshot ?: return
+        preparedPreview = null
+        scannedSnapshot = null
+        mutable.update { it.copy(preview = null) }
         run(Operation.PREVIEWING, "读取远端清单失败，请重试") {
             mutable.update { it.copy(syncStatus = "正在读取远端清单…") }
             current.settings.connect(current.password) { connection ->
                 val result = repository.preview(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot))
                 currentCoroutineContext().ensureActive()
-                val summary = if (result is RepositoryResult.Success) withContext(Dispatchers.Default) { result.value.toUiState() } else null
-                if (result is RepositoryResult.Success) pendingPlan = result.value
-                mutable.update {
-                    when (result) {
-                        is RepositoryResult.Success -> it.copy(preview = summary, syncStatus = null)
-                        is RepositoryResult.Failure -> it.copy(message = result.message, syncStatus = null)
+                when (result) {
+                    is RepositoryResult.Success -> {
+                        val summary = withContext(Dispatchers.Default) { result.value.toUiState() }
+                        preparedPreview = PreparedPreview(scan, result.value)
+                        mutable.update { it.copy(preview = summary, syncStatus = null) }
+                    }
+                    is RepositoryResult.Failure -> {
+                        clearPreparedSync()
+                        mutable.update { it.copy(message = result.message, syncStatus = "预览未完成，请重新扫描并预览") }
                     }
                 }
             }
@@ -195,16 +214,15 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     }
 
     private fun confirm(current: MainUiState) {
-        val plan = pendingPlan ?: return
-        val scan = snapshot ?: return
+        val (scan, plan) = preparedPreview ?: return
         val approved = current.confirmation == Confirmation.BULK_DELETE
         if (plan.requiresBulkDeleteConfirmation && !approved) {
             mutable.update { it.copy(confirmation = Confirmation.BULK_DELETE) }
             return
         }
-        invalidatePlan(clearScan = true)
+        clearPreparedSync()
         mutable.update {
-            it.copy(confirmation = Confirmation.NONE, preview = null, scan = null, syncStatus = "正在启动同步…")
+            it.copy(confirmation = Confirmation.NONE, syncStatus = "正在启动同步…")
         }
         run(Operation.EXECUTING, "同步失败，请重新扫描") {
             current.settings.connect(current.password) { connection ->
@@ -234,7 +252,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
 }
 
 private fun SyncPreviewResult.toUiState() = SyncPreviewUiState(
-    operations = operations.map { PlannedOperationUiModel(it.action.name, it.relativePath, it.reason) },
+    operations = operations.map { PlannedOperationUiModel(it.action, it.relativePath, it.reason) },
     quarantineCount = quarantineCount,
     bulkDeleteThreshold = bulkDeleteThreshold,
     requiresBulkDeleteConfirmation = requiresBulkDeleteConfirmation,

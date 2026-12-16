@@ -1,5 +1,7 @@
-package mirujam.mirusync
+package mirujam.mirusync.ui
 
+import mirujam.mirusync.domain.PlannedAction
+import mirujam.mirusync.domain.model.RunSummary
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -46,10 +47,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import mirujam.mirusync.ui.MainAction
-import mirujam.mirusync.ui.Operation
-import mirujam.mirusync.ui.Confirmation
-import mirujam.mirusync.ui.MainUiState
 
 @Composable
 fun MiruSyncScreen(
@@ -70,15 +67,11 @@ fun MiruSyncScreen(
     val scanning = uiState.operation == Operation.SCANNING
     val scanProgress = uiState.scanProgress
     val message = uiState.message
-    val connectionChecking = uiState.operation == Operation.TESTING
-    val connectionStatus = uiState.connectionStatus
     val preview = uiState.preview
     val previewOperations = preview?.operations
-    val confirmBulkDeletes = uiState.confirmation == Confirmation.BULK_DELETE
     val syncBusy = uiState.syncBusy
     val syncStatus = uiState.syncStatus
     val lastRun = uiState.lastRun
-    val confirmDeletes = uiState.confirmation != Confirmation.NONE
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -253,7 +246,6 @@ fun MiruSyncScreen(
                                     onAction(MainAction.Execute)
                                 }) { Text("查看并执行") }
                             }
-                            syncStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                             previewOperations?.let { operations ->
                                 HorizontalDivider()
                                 Text("计划操作：${operations.size} 项", fontWeight = FontWeight.SemiBold)
@@ -281,23 +273,12 @@ fun MiruSyncScreen(
             previewOperations?.let { operations ->
                 items(operations.size) { index ->
                     val operation = operations[index]
-                    Text("${operation.action} · ${operation.relativePath} · ${operation.reason}", style = MaterialTheme.typography.bodySmall)
+                    Text("${operation.action.displayName()} · ${operation.relativePath} · ${operation.reason}", style = MaterialTheme.typography.bodySmall)
                 }
             }
             lastRun?.let { run ->
                 item {
-                    SectionTitle("最近运行结果", icon = Icons.Filled.History)
-                    Card(shape = RoundedCornerShape(20.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
-                        Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Surface(shape = RoundedCornerShape(14.dp), color = if (run.status == "SUCCESS") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer) {
-                                Text(if (run.status == "SUCCESS") "✓" else "!", Modifier.padding(horizontal = 14.dp, vertical = 11.dp), fontWeight = FontWeight.Bold)
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(if (run.status == "SUCCESS") "同步成功" else "${run.status} · 未全部完成", fontWeight = FontWeight.SemiBold)
-                                Text(run.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
+                    LastRunCard(run)
                 }
             }
             item {
@@ -314,48 +295,10 @@ fun MiruSyncScreen(
         }
     }
 
-    uiState.editor?.let { draft -> AlertDialog(
-        onDismissRequest = { onAction(MainAction.DismissServerDialog) },
-        title = { Text("服务器连接") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = draft.taskName, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(taskName = it))) }, label = { Text("任务名称") }, singleLine = true)
-                OutlinedTextField(value = draft.host, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(host = it))) }, label = { Text("主机名或 IP") }, singleLine = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = draft.port, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(port = it.filter(Char::isDigit).take(5)))) }, label = { Text("端口") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = draft.share, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(share = it))) }, label = { Text("共享名") }, modifier = Modifier.weight(1f), singleLine = true)
-                }
-                OutlinedTextField(value = draft.remoteRoot, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(remoteRoot = it.trim('/').replace('\\', '/')))) }, label = { Text("任务专属目标目录") }, singleLine = true)
-                OutlinedTextField(value = draft.username, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(username = it))) }, label = { Text("账号") }, singleLine = true)
-                OutlinedTextField(value = draft.domain, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(domain = it))) }, label = { Text("域（可选）") }, singleLine = true)
-                PasswordField(password, uiState.idle, onAction)
-                Text("连接测试仅认证并读取目标目录，不会写入远端。密码只用于本次连接。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                connectionStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (it.startsWith("连接成功")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
-            }
-        },
-        confirmButton = { Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(enabled = uiState.idle, onClick = {
-                onAction(MainAction.TestConnection)
-            }) { Text(if (connectionChecking) "测试中…" else "测试连接") }
-            Button(enabled = uiState.idle, onClick = { onAction(MainAction.SaveDraft) }) { Text("保存") }
-        } },
-        dismissButton = { TextButton(enabled = uiState.idle, onClick = { onAction(MainAction.DismissServerDialog) }) { Text("取消") } }
-    ) }
-    if (confirmDeletes) AlertDialog(
-        onDismissRequest = { onAction(MainAction.DismissExecutionConfirmation) },
-        title = { Text(if (confirmBulkDeletes) "确认大量移入回收站" else "确认执行同步") },
-        text = { Text(when {
-            preview?.requiresBulkDeleteConfirmation == true ->
-                "计划将 ${preview.quarantineCount} 个文件移入回收站，已达到本次确认阈值（${preview.bulkDeleteThreshold} 个文件）。" +
-                    if (confirmBulkDeletes) "确认执行此计划？" else "继续后还需再次确认。"
-            preview?.targetWillBeCreated == true -> "任务目标目录当前不存在。执行时会在此 SMB 共享内创建目录：$remoteRoot，并按预览计划上传。"
-            else -> "将按预览计划上传文件。计划中的本地删除项会移动到服务器任务回收站；远端其他文件不会删除。"
-        }) },
-        confirmButton = { Button(enabled = !syncBusy, onClick = {
-            onAction(MainAction.ConfirmExecution)
-        }) { Text(if (preview?.requiresBulkDeleteConfirmation == true && !confirmBulkDeletes) "继续确认" else "确认并执行") } },
-        dismissButton = { TextButton(onClick = { onAction(MainAction.DismissExecutionConfirmation) }) { Text("取消") } }
-    )
+    if (uiState.editor != null) ServerEditorDialog(uiState, onAction)
+    if (uiState.confirmation != Confirmation.NONE && preview != null) {
+        ExecutionConfirmationDialog(preview, uiState.confirmation, remoteRoot, onAction)
+    }
     message?.let { text -> AlertDialog(onDismissRequest = { onAction(MainAction.ClearMessage) }, title = { Text("提示") }, text = { Text(text) }, confirmButton = { TextButton(onClick = { onAction(MainAction.ClearMessage) }) { Text("确定") } }) }
 }
 
@@ -398,4 +341,92 @@ private fun formatBytes(value: Long): String = when {
     else -> "%.1f GB".format(value / (1024.0 * 1024 * 1024))
 }
 
+@Composable
+private fun ServerEditorDialog(uiState: MainUiState, onAction: (MainAction) -> Unit) {
+    val draft = uiState.editor ?: return
+    val enabled = uiState.idle
+    AlertDialog(
+        onDismissRequest = { if (enabled) onAction(MainAction.DismissServerDialog) },
+        title = { Text("服务器连接") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(enabled = enabled, value = draft.taskName, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(taskName = it))) }, label = { Text("任务名称") }, singleLine = true)
+                OutlinedTextField(enabled = enabled, value = draft.host, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(host = it))) }, label = { Text("主机名或 IP") }, singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(enabled = enabled, value = draft.port, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(port = it.filter(Char::isDigit).take(5)))) }, label = { Text("端口") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(enabled = enabled, value = draft.share, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(share = it))) }, label = { Text("共享名") }, modifier = Modifier.weight(1f), singleLine = true)
+                }
+                OutlinedTextField(enabled = enabled, value = draft.remoteRoot, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(remoteRoot = it.trim('/').replace('\\', '/')))) }, label = { Text("任务专属目标目录") }, singleLine = true)
+                OutlinedTextField(enabled = enabled, value = draft.username, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(username = it))) }, label = { Text("账号") }, singleLine = true)
+                OutlinedTextField(enabled = enabled, value = draft.domain, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(domain = it))) }, label = { Text("域（可选）") }, singleLine = true)
+                PasswordField(uiState.password, enabled, onAction)
+                Text("连接测试仅认证并读取目标目录，不会写入远端。密码只用于本次连接。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                uiState.connectionStatus?.let { Text(it.message, style = MaterialTheme.typography.bodySmall, color = if (it.succeeded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = { Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(enabled = enabled, onClick = {
+                onAction(MainAction.TestConnection)
+            }) { Text(if (uiState.operation == Operation.TESTING) "测试中…" else "测试连接") }
+            Button(enabled = enabled, onClick = { onAction(MainAction.SaveDraft) }) { Text("保存") }
+        } },
+        dismissButton = { TextButton(enabled = enabled, onClick = { onAction(MainAction.DismissServerDialog) }) { Text("取消") } }
+    )
+}
 
+@Composable
+private fun ExecutionConfirmationDialog(
+    preview: SyncPreviewUiState,
+    confirmation: Confirmation,
+    remoteRoot: String,
+    onAction: (MainAction) -> Unit
+) {
+    val confirmBulkDeletes = confirmation == Confirmation.BULK_DELETE
+    AlertDialog(
+        onDismissRequest = { onAction(MainAction.DismissExecutionConfirmation) },
+        title = { Text(if (confirmBulkDeletes) "确认大量移入回收站" else "确认执行同步") },
+        text = { Text(when {
+            preview.requiresBulkDeleteConfirmation ->
+                "计划将 ${preview.quarantineCount} 个文件移入回收站，已达到本次确认阈值（${preview.bulkDeleteThreshold} 个文件）。" +
+                    if (confirmBulkDeletes) "确认执行此计划？" else "继续后还需再次确认。"
+            preview.targetWillBeCreated -> "任务目标目录当前不存在。执行时会在此 SMB 共享内创建目录：$remoteRoot，并按预览计划上传。"
+            else -> "将按预览计划上传文件。计划中的本地删除项会移动到服务器任务回收站；远端其他文件不会删除。"
+        }) },
+        confirmButton = { Button(onClick = {
+            onAction(MainAction.ConfirmExecution)
+        }) { Text(if (preview.requiresBulkDeleteConfirmation && !confirmBulkDeletes) "继续确认" else "确认并执行") } },
+        dismissButton = { TextButton(onClick = { onAction(MainAction.DismissExecutionConfirmation) }) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun LastRunCard(run: RunSummary) {
+    SectionTitle("最近运行结果", icon = Icons.Filled.History)
+    Card(shape = RoundedCornerShape(20.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
+        Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = RoundedCornerShape(14.dp), color = if (run.status == "SUCCESS") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer) {
+                Text(if (run.status == "SUCCESS") "✓" else "!", Modifier.padding(horizontal = 14.dp, vertical = 11.dp), fontWeight = FontWeight.Bold)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(runStatusName(run.status), fontWeight = FontWeight.SemiBold)
+                Text(run.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+private fun PlannedAction.displayName() = when (this) {
+    PlannedAction.UPLOAD -> "上传"
+    PlannedAction.SKIP -> "跳过"
+    PlannedAction.QUARANTINE -> "移入回收站"
+    PlannedAction.CONFLICT -> "冲突（保留远端原文件）"
+}
+
+private fun runStatusName(status: String) = when (status) {
+    "SUCCESS" -> "同步成功"
+    "PARTIAL" -> "部分完成"
+    "CANCELLED" -> "已取消 · 已确认完成的文件保留"
+    "INTERRUPTED" -> "上次同步中断 · 请重新预览以核对远端"
+    "FAILED" -> "同步未完成 · 请排查原因后重新扫描"
+    else -> "同步未全部完成"
+}
