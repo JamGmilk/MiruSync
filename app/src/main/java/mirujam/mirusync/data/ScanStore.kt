@@ -56,11 +56,12 @@ internal class ScanStore(private val database: BackupDatabase) {
         """.trimIndent(), arrayOf(task, source, task, source, task, source))
     }
 
-    fun latestComplete(task: String, root: SourceRoot, id: String): Boolean = database.readableDatabase.rawQuery(
-        "SELECT scan_id,status,uri,alias FROM source_scans WHERE task_key=? AND source_id=? ORDER BY rowid DESC LIMIT 1",
+    fun matchesLatest(task: String, root: SourceRoot, id: String, reason: String?): Boolean = database.readableDatabase.rawQuery(
+        "SELECT scan_id,status,uri,alias,reason FROM source_scans WHERE task_key=? AND source_id=? ORDER BY rowid DESC LIMIT 1",
         arrayOf(task, root.sourceId)
-    ).use { it.moveToFirst() && it.getString(0) == id && it.getString(1) == "COMPLETE" &&
-        it.getString(2) == root.uri && it.getString(3) == root.alias }
+    ).use { it.moveToFirst() && it.getString(0) == id &&
+        it.getString(1) == (if (reason == null) "COMPLETE" else "INCOMPLETE") &&
+        it.getString(2) == root.uri && it.getString(3) == root.alias && it.getString(4) == reason }
 
     fun read(id: String, root: SourceRoot, files: MutableList<SyncFile>, directories: MutableList<SyncFile>) {
         database.readableDatabase.rawQuery(

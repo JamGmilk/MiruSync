@@ -113,17 +113,24 @@ internal class SmbRemoteStorage(private val config: SmbConfig, private val share
     /** The caller owns [input]. No path-based cleanup or retry after a failed SMB request. */
     suspend fun upload(
         relativePath: String, runId: String, input: InputStream, expectedSize: Long,
+        canWrite: () -> Boolean,
         sourceStillStable: (Long) -> Boolean, bytesWritten: (Long) -> Unit, verifying: () -> Unit,
         beforeTemp: () -> Unit, verified: (UploadedFile) -> Unit,
         beforePublish: () -> Unit, committed: (UploadedFile) -> Unit
     ) {
         val finalPath = managedPath(config, relativePath)
         val tempPath = managedStagingPath(config, relativePath, runId, trash = false)
+        fun requireWritePermission() {
+            if (!canWrite()) stop(SmbResult.Category.PLAN_CHANGED, "来源或授权已变化，请重新扫描预览")
+        }
+        requireWritePermission()
         withParents(share, finalPath, create = true, existingPrefix = config.root.toSmbPath()) {
             requireAbsent(finalPath)
             currentCoroutineContext().ensureActive()
+            requireWritePermission()
             beforeTemp()
             withParents(share, tempPath, create = true, existingPrefix = config.root.toSmbPath()) {
+                requireWritePermission()
                 share.openFile(tempPath, EnumSet.of(AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE, AccessMask.DELETE),
                     EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL), EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
                     SMB2CreateDisposition.FILE_CREATE, regularOpenOptions()).use { file ->

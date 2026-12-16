@@ -22,6 +22,7 @@ import mirujam.mirusync.domain.SyncPlanning.ExecutionDecision
 import mirujam.mirusync.domain.SyncedRecord
 import mirujam.mirusync.domain.model.SyncExecutionResult
 import mirujam.mirusync.domain.model.SyncFile
+import mirujam.mirusync.domain.model.SyncMode
 import mirujam.mirusync.domain.model.SyncPreviewResult
 import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
@@ -50,11 +51,11 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
         SmbResult.Success(message)
     }
 
-    suspend fun preview(config: SmbConfig, scan: SyncSnapshot, taskKey: String): SmbResult<SyncPreviewResult> {
-        if (!scan.usable()) return invalidSource()
+    suspend fun preview(config: SmbConfig, scan: SyncSnapshot, taskKey: String, mode: SyncMode): SmbResult<SyncPreviewResult> {
+        if (!scan.usable(mode)) return invalidSource()
         return withSmbSession(config) { remote ->
             remote.reconcile(taskKey)?.let { return@withSmbSession it }
-            val plan = planSync(taskKey, scan, database.records(taskKey), remote.listFiles())
+            val plan = planSync(taskKey, scan, database.records(taskKey), remote.listFiles(), mode)
                 ?: return@withSmbSession missingTarget()
             SmbResult.Success(plan)
         }
@@ -70,19 +71,22 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
         canWrite: () -> Boolean,
         refreshQuarantine: suspend () -> SyncSnapshot?
     ): SmbResult<SyncExecutionResult> = withContext(Dispatchers.IO) {
-        val run = Run(taskKey, scan, onProgress, canWrite, refreshQuarantine)
+        val mode = expectedPlan.mode
+        val run = Run(taskKey, scan, mode, onProgress, canWrite, refreshQuarantine)
         var started = false
         try {
-            database.startRun(run.id, taskKey)
+            val scope = if (mode == SyncMode.PARTIAL_UPLOAD) "仅上传；跳过来源：${scan.skippedSources.joinToString("；")}" else "同步进行中"
+            database.startRun(run.id, taskKey, scope)
             started = true
-            val outcome = if (!scan.usable() || !canWrite()) invalidSource() else withSmbSession(config) { remote ->
+            val outcome = if (!scan.usable(mode) || !canWrite()) invalidSource() else withSmbSession(config) { remote ->
                 remote.reconcile(taskKey)?.let { return@withSmbSession it }
                 run.applyPlan(remote, expectedPlan, approveDeletes)
             }
             currentCoroutineContext().ensureActive()
-            if (outcome is SmbResult.Failure) run.stop(outcome.message)
-            run.finish()
-            outcome
+            if (outcome is SmbResult.Failure) run.abort(outcome.message)
+            val result = run.result()
+            database.finishRun(run.id, result.status, result.summary(), result.problemPath)
+            if (outcome is SmbResult.Failure && mode == SyncMode.MIRROR) outcome else SmbResult.Success(result)
         } catch (cancelled: CancellationException) {
             if (started) run.finishIfPossible("CANCELLED", "运行已取消；已确认完成的项目保留")
             throw cancelled
@@ -90,8 +94,9 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
             val failure = if (error is SQLiteException) SmbResult.Failure(SmbResult.Category.STORAGE, "本地记账失败，请检查存储后重新预览")
                 else SmbResult.Failure(SmbResult.Category.REMOTE_ERROR, "同步意外中断；已提交的记录保留，请重新预览")
             if (started) {
-                run.stop(failure.message)
-                run.finishIfPossible("FAILED", "同步已中止")
+                run.abort(failure.message)
+                run.finishIfPossible(run.result().status, "同步已中止")
+                if (mode == SyncMode.PARTIAL_UPLOAD) return@withContext SmbResult.Success(run.result())
             }
             failure
         }
@@ -100,6 +105,7 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
     private inner class Run(
         private val task: String,
         private val scan: SyncSnapshot,
+        private val mode: SyncMode,
         private val progress: (SyncProgress) -> Unit,
         private val canWrite: () -> Boolean,
         private val refresh: suspend () -> SyncSnapshot?
@@ -113,13 +119,14 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
         private var activePath: String? = null
         private var firstFailure: String? = null
         private var firstFailurePath: String? = null
-        private val sources = scan.sources.associateBy { it.alias }
+        private var abortReason: String? = null
+        private val sources = scan.participatingSources(mode).orEmpty().associateBy { it.alias }
 
         suspend fun applyPlan(remote: SmbRemoteStorage, expected: SyncPreviewResult, approveDeletes: Boolean): SmbResult<SyncExecutionResult> {
             progress(SyncProgress.ListingRemote)
             val listing = remote.listFiles()
             val records = database.records(task)
-            val plan = planSync(task, scan, records, listing) ?: return missingTarget()
+            val plan = planSync(task, scan, records, listing, mode) ?: return missingTarget()
             when (SyncPlanning.checkExecution(plan, expected, approveDeletes)) {
                 ExecutionDecision.PLAN_CHANGED -> return changed()
                 ExecutionDecision.CONFIRMATION_REQUIRED -> return changed("删除数量达到保护阈值，需重新预览并确认")
@@ -146,11 +153,11 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
                         upload(remote, file, previous, plan.plan.uploads)?.let { return it }
                     }
                     PlannedAction.QUARANTINE -> {
-                        if (failed != 0 || plan.plan.conflicts != 0 || uploaded != plan.plan.uploads) return changed()
+                        if (mode != SyncMode.MIRROR || failed != 0 || plan.plan.conflicts != 0 || uploaded != plan.plan.uploads) return changed()
                         if (quarantined == 0) {
                             val boundary = refresh() ?: return changed()
                             val latest = remote.listFiles()
-                            val current = planSync(task, boundary, database.records(task), latest) ?: return changed()
+                            val current = planSync(task, boundary, database.records(task), latest, mode) ?: return changed()
                             if (current.plan.conflicts != 0 || current.plan.uploads != 0 ||
                                 current.operations.filter { it.action == PlannedAction.QUARANTINE } != moves) return changed()
                         }
@@ -162,10 +169,11 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
                 }
                 activePath = null
             }
-            if (failed > 0 && uploaded + skipped + quarantined == 0) {
+            if (mode == SyncMode.MIRROR && failed > 0 && uploaded + skipped + quarantined == 0) {
+                // Conflicts are already counted; use the existing terminal error status for mirror.
                 return SmbResult.Failure(SmbResult.Category.CONFLICT, checkNotNull(firstFailure))
             }
-            return SmbResult.Success(SyncExecutionResult(id, uploaded, skipped, quarantined, failed, sent))
+            return SmbResult.Success(result())
         }
 
         private suspend fun upload(remote: SmbRemoteStorage, file: SyncFile, previous: SyncedRecord?, total: Int): SmbResult.Failure? {
@@ -188,7 +196,7 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
             var completed = false
             try {
                 input.use {
-                    remote.upload(path, id, it, size,
+                    remote.upload(path, id, it, size, canWrite = canWrite,
                         sourceStillStable = { copied -> scanner.verifiedSize(uri, file) == copied && canWrite() &&
                             database.record(task, file.sourceId, path) == previous },
                         bytesWritten = { sent += it },
@@ -238,34 +246,30 @@ internal class SyncExecutor(private val resolver: ContentResolver, private val d
             if (activePath != null || failed == 0) failed++
         }
 
-        fun finish() {
-            val status = when {
-                failed == 0 -> "SUCCESS"
-                uploaded + skipped + quarantined == 0 -> "FAILED"
-                else -> "PARTIAL"
-            }
-            database.finishRun(id, status, summary(), firstFailurePath)
+        fun abort(message: String) {
+            abortReason = message
+            if (activePath != null || failed == 0) stop(message)
         }
 
-        private fun summary() = "上传 $uploaded，跳过 $skipped，移入回收站 $quarantined，失败 $failed，已确认写入 $sent 字节" +
-            (firstFailure?.let { "；首个失败：$it" } ?: "")
+        fun result() = SyncExecutionResult(id, uploaded, skipped, quarantined, failed, sent, mode,
+            scan.skippedSources, firstFailure, firstFailurePath, abortReason)
 
         fun finishIfPossible(status: String, message: String) {
             try {
-                database.finishRun(id, status, "$message；${summary()}", firstFailurePath ?: activePath)
+                database.finishRun(id, status, "$message；${result().summary()}", firstFailurePath ?: activePath)
             } catch (_: SQLiteException) {
                 // Leave RUNNING for startup recovery if storage is still unavailable.
             }
         }
     }
 
-    private fun SyncSnapshot.usable() = complete && errors.isEmpty() && sources.isNotEmpty() &&
-        sources.all { it.hasReadPermission } && files.all { it.documentUri != null && it.documentId != null }
+    private fun SyncSnapshot.usable(mode: SyncMode) = participatingSources(mode) != null &&
+        files.all { it.documentUri != null && it.documentId != null }
 
     private fun invalidSource() = SmbResult.Failure(SmbResult.Category.SOURCE_ACCESS, "源扫描不完整、读取失败或授权已变化，请检查授权并重新扫描")
     private fun missingTarget() = SmbResult.Failure(SmbResult.Category.TARGET_MISSING, "已备份的任务目标目录不存在，请核对目标后重新预览")
     private fun changed(message: String = "来源、目标或计划已变化，请重新扫描并预览") = SmbResult.Failure(SmbResult.Category.PLAN_CHANGED, message)
 
-    private fun planSync(task: String, scan: SyncSnapshot, records: List<SyncedRecord>, listing: RemoteListing) =
-        SyncPlanning.plan(task, scan, records, listing.files, listing.rootExists)
+    private fun planSync(task: String, scan: SyncSnapshot, records: List<SyncedRecord>, listing: RemoteListing, mode: SyncMode) =
+        SyncPlanning.plan(task, scan, records, listing.files, listing.rootExists, mode)
 }

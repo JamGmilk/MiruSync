@@ -47,7 +47,7 @@ private fun MiruSyncApp() {
         uiState = uiState,
         onAction = { action ->
             val needsNetwork = action == MainAction.TestConnection || action == MainAction.Preview ||
-                action == MainAction.Execute || action == MainAction.ConfirmExecution
+                action == MainAction.PreviewPartialUpload || action == MainAction.Execute || action == MainAction.ConfirmExecution
             if (needsNetwork && Build.VERSION.SDK_INT >= 37 &&
                 context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
                 viewModel.dispatch(MainAction.NetworkPermissionRequired)

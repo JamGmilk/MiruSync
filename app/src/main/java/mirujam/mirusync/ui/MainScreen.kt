@@ -235,7 +235,11 @@ fun MiruSyncScreen(
             }
             scan?.let { result ->
                 item {
-                    SectionTitle("本次扫描", if (result.complete) "扫描完整 · 可进行远端差异预览" else "扫描不完整 · 已阻止删除推断", if (result.complete) Icons.Filled.CheckCircle else Icons.Filled.Warning)
+                    SectionTitle("本次扫描", when {
+                        result.complete -> "扫描完整 · 可进行远端差异预览"
+                        result.partialUploadAvailable -> "部分来源失败 · 可单独预览仅上传"
+                        else -> "扫描不完整 · 无可用来源"
+                    }, if (result.complete) Icons.Filled.CheckCircle else Icons.Filled.Warning)
                     Card(shape = RoundedCornerShape(22.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
                         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -245,15 +249,16 @@ fun MiruSyncScreen(
                             }
                             val knownBytes = result.knownBytes
                             val unknownSizes = result.unknownSizes
-                            if (result.complete && uiState.editor == null) PasswordField(password, uiState.canEdit, onAction)
+                            val canPreview = result.complete || result.partialUploadAvailable
+                            if (canPreview && uiState.editor == null) PasswordField(password, uiState.canEdit, onAction)
                             Text("扫描只读取 Android 设备源文件。连接 SMB 时可能需要局域网权限，预览并确认后才会写入。", style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(enabled = uiState.canEdit && result.complete && share.isNotBlank() && host.isNotBlank(), modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
-                                    onAction(MainAction.Preview)
-                                }) { Text("远端差异预览") }
+                                OutlinedButton(enabled = uiState.canEdit && canPreview && share.isNotBlank() && host.isNotBlank(), modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
+                                    onAction(if (result.complete) MainAction.Preview else MainAction.PreviewPartialUpload)
+                                }) { Text(if (result.complete) "远端差异预览" else "预览仅上传") }
                                 Button(enabled = uiState.canEdit && preview != null, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
                                     onAction(MainAction.Execute)
-                                }) { Text("查看并执行") }
+                                }) { Text(if (preview?.partialUpload == true) "核对仅上传" else "查看并执行") }
                             }
                             previewOperations?.let { operations ->
                                 HorizontalDivider()
@@ -264,7 +269,10 @@ fun MiruSyncScreen(
                                     Text("冲突 ${plan.conflicts}（含更新受阻 ${plan.blockedUpdates}）· 移入回收站 ${plan.quarantineCount}")
                                     if (plan.conflicts > 0) Text("不会覆盖已有文件，本次不移入回收站。请核对冲突，解决后重新扫描预览。", color = MaterialTheme.colorScheme.error)
                                     if (plan.targetWillBeCreated && plan.additions + plan.missing > 0) Text("执行时创建目标目录：$remoteRoot")
-                                    Text("达到 ${plan.bulkDeleteThreshold} 个文件时需再次确认。本次${if (plan.requiresBulkDeleteConfirmation) "需要" else "无需"}二次确认。", style = MaterialTheme.typography.bodySmall)
+                                    if (plan.partialUpload) {
+                                        Text("仅上传完整来源的新增与缺失文件。不回收、不覆盖；结果不会计为完整成功。")
+                                        plan.skippedSources.forEach { Text("跳过 $it", color = MaterialTheme.colorScheme.error) }
+                                    } else Text("达到 ${plan.bulkDeleteThreshold} 个文件时需再次确认。本次${if (plan.requiresBulkDeleteConfirmation) "需要" else "无需"}二次确认。", style = MaterialTheme.typography.bodySmall)
                                 }
                                 Text("完整操作列表见下方", style = MaterialTheme.typography.bodySmall)
                             }
@@ -451,7 +459,11 @@ private fun ExecutionConfirmationDialog(
     val confirmBulkDeletes = confirmation == Confirmation.BULK_DELETE
     AlertDialog(
         onDismissRequest = { onAction(MainAction.DismissExecutionConfirmation) },
-        title = { Text(if (confirmBulkDeletes) "确认大量移入回收站" else "确认执行同步") },
+        title = { Text(when (confirmation) {
+            Confirmation.PARTIAL_UPLOAD -> "确认仅上传"
+            Confirmation.BULK_DELETE -> "确认大量移入回收站"
+            else -> "确认执行同步"
+        }) },
         text = { Text(when {
             preview.requiresBulkDeleteConfirmation ->
                 "计划将 ${preview.quarantineCount} 个文件移入回收站，已达到本次确认阈值（${preview.bulkDeleteThreshold} 个文件）。" +
@@ -460,8 +472,12 @@ private fun ExecutionConfirmationDialog(
                 if (preview.targetWillBeCreated && preview.additions + preview.missing > 0) append("将创建目标目录：$remoteRoot。\n")
                 append("上传 ${preview.additions + preview.missing} 个文件，跳过 ${preview.skips} 个，移入服务器回收站 ${preview.quarantineCount} 个。")
                 if (preview.conflicts > 0) append("\n冲突 ${preview.conflicts} 项将保留原件，不能全部完成。")
+                if (preview.partialUpload) {
+                    append("\n不回收、不覆盖。结果不会计为完整成功。跳过来源：")
+                    preview.skippedSources.forEach { append("\n• $it") }
+                }
             }
-        }) },
+        }, Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { Button(onClick = {
             onAction(MainAction.ConfirmExecution)
         }) { Text(if (preview.requiresBulkDeleteConfirmation && !confirmBulkDeletes) "继续确认" else "确认并执行") } },

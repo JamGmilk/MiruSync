@@ -12,16 +12,31 @@ data class SyncFile(
     val documentId: String?
 ) : LocalFileMetadata
 
+enum class SyncMode { MIRROR, PARTIAL_UPLOAD }
+
 data class SyncSnapshot(
     val files: List<SyncFile>,
-    val complete: Boolean,
-    val errors: List<String>,
+    val sourceFailures: Map<String, String>,
     val visitedDirectories: Int,
     val sources: List<SourceRoot>,
     val scanIds: Map<String, String>,
     val directories: List<SyncFile>,
     val configRevision: Long
-)
+) {
+    val complete get() = sources.isNotEmpty() && sourceFailures.isEmpty()
+    val skippedSources get() = sources.mapNotNull { source ->
+        sourceFailures[source.sourceId]?.let { "${source.alias}：$it" }
+    }
+
+    /** Only a complete, granted current attempt may contribute files or directories. */
+    fun participatingSources(mode: SyncMode): List<SourceRoot>? {
+        val ids = sources.mapTo(hashSetOf()) { it.sourceId }
+        if (ids.size != sources.size || ids != scanIds.keys || !ids.containsAll(sourceFailures.keys)) return null
+        if ((mode == SyncMode.MIRROR) != complete) return null
+        val participating = sources.filterNot { it.sourceId in sourceFailures }
+        return participating.takeIf { it.isNotEmpty() && it.all(SourceRoot::hasReadPermission) }
+    }
+}
 
 data class SourceRoot(
     val uri: String,

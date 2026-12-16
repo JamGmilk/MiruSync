@@ -5,24 +5,27 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import mirujam.mirusync.domain.model.FailureCategory
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.ScanStore
 import mirujam.mirusync.data.SourceScanner
 import mirujam.mirusync.data.remote.SyncExecutor
 import mirujam.mirusync.domain.SyncRepository
+import mirujam.mirusync.domain.model.FailureCategory
 import mirujam.mirusync.domain.model.RepositoryResult
 import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
 import mirujam.mirusync.domain.model.SyncExecutionResult
+import mirujam.mirusync.domain.model.SyncMode
 import mirujam.mirusync.domain.model.SyncPreviewResult
 import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
@@ -124,37 +127,47 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     private fun networkAllowed() = Build.VERSION.SDK_INT < 37 ||
         appContext.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
 
-    private fun matchesConfiguration(scan: SyncSnapshot, key: String, connection: ServerConnection): Boolean {
-        if (!networkAllowed()) return false
+    private fun matchesConfiguration(scan: SyncSnapshot, key: String, connection: ServerConnection, mode: SyncMode): Boolean {
+        if (!networkAllowed() || scan.participatingSources(mode) == null) return false
         val saved = settings.loadServerSettings()
         val roots = currentSources()
         return scan.configRevision == configRevision && saved.key() == key && saved.host == connection.host && saved.port == connection.port &&
             saved.share == connection.share && saved.remoteRoot == connection.remoteRoot &&
             saved.username == connection.username && saved.domain == connection.domain &&
-            roots.isNotEmpty() && roots.all { it.hasReadPermission } && roots.toSet() == scan.sources.toSet()
+            roots.toSet() == scan.sources.toSet()
     }
 
     private fun staleScan() = RepositoryResult.Failure(
         FailureCategory.PLAN_CHANGED, "目标、来源、读取或网络授权已变化，请重新扫描并预览"
     )
 
-    override suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String): RepositoryResult<SyncPreviewResult> {
+    override suspend fun discardPreview(preview: SyncPreviewResult) = withContext(Dispatchers.IO) {
+        configMutex.withLock { if (pendingPreview === preview) pendingPreview = null }
+    }
+
+    override suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, mode: SyncMode): RepositoryResult<SyncPreviewResult> {
         val config = connection.toSmbConfig()
+        var issued: SyncPreviewResult? = null
         return try {
             withContext(Dispatchers.IO) {
                 configMutex.withLock {
                     pendingPreview = null
-                    if (!matchesConfiguration(scan, taskKey, connection) || !scanCoordinator.matchesPersisted(taskKey, scan)) {
+                    if (!matchesConfiguration(scan, taskKey, connection, mode) || !scanCoordinator.matchesPersisted(taskKey, scan, mode)) {
                         return@withLock staleScan()
                     }
-                    val result = executor.preview(config, scan, taskKey)
+                    val result = executor.preview(config, scan, taskKey, mode)
                     currentCoroutineContext().ensureActive()
+                    if (!matchesConfiguration(scan, taskKey, connection, mode)) return@withLock staleScan()
                     result.map {
+                        issued = it
                         pendingPreview = it
                         it
                     }
                 }
             }
+        } catch (cancelled: CancellationException) {
+            issued?.let { withContext(NonCancellable) { discardPreview(it) } }
+            throw cancelled
         } finally {
             config.password.fill('\u0000')
             connection.password.fill('\u0000')
@@ -170,24 +183,26 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
                     configMutex.withLock {
                         val preview = pendingPreview
                         pendingPreview = null
-                        if (expectedPlan !== preview || !matchesConfiguration(scan, taskKey, connection) ||
-                            expectedPlan.scanIds != scan.scanIds || !scanCoordinator.matchesPersisted(taskKey, scan)
+                        val mode = expectedPlan.mode
+                        if (expectedPlan !== preview || !matchesConfiguration(scan, taskKey, connection, mode) ||
+                            expectedPlan.scanIds != scan.scanIds || !scanCoordinator.matchesPersisted(taskKey, scan, mode)
                         ) return@withLock staleScan()
                         if (expectedPlan.requiresBulkDeleteConfirmation && !approveBulkDeletes) {
                             return@withLock RepositoryResult.Failure(FailureCategory.PLAN_CHANGED, "删除数量达到保护阈值，请重新预览并确认")
                         }
                         suspend fun refresh(): SyncSnapshot? {
-                            if (!matchesConfiguration(scan, taskKey, connection)) return null
+                            if (!matchesConfiguration(scan, taskKey, connection, mode)) return null
                             val fresh = scanLocked(taskKey, onProgress)
-                            return fresh.takeIf { scan.sameContents(it) && matchesConfiguration(it, taskKey, connection) &&
-                                scanCoordinator.matchesPersisted(taskKey, it) }
+                            return fresh.takeIf { scan.sameContents(it) && matchesConfiguration(it, taskKey, connection, mode) &&
+                                scanCoordinator.matchesPersisted(taskKey, it, mode) }
                         }
-                        val active = if (expectedPlan.quarantineCount > 0) refresh() ?: return@withLock staleScan() else scan
+                        val needsRefresh = mode == SyncMode.PARTIAL_UPLOAD || expectedPlan.quarantineCount > 0
+                        val active = if (needsRefresh) refresh() ?: return@withLock staleScan() else scan
                         currentCoroutineContext().ensureActive()
                         executor.execute(config, active, taskKey, expectedPlan.copy(scanIds = active.scanIds), approveBulkDeletes,
                             onProgress = onProgress,
-                            canWrite = { matchesConfiguration(active, taskKey, connection) },
-                            refreshQuarantine = { refresh() }
+                            canWrite = { matchesConfiguration(active, taskKey, connection, mode) },
+                            refreshQuarantine = { if (mode == SyncMode.MIRROR) refresh() else null }
                         ).toRepositoryResult()
                     }
                 }

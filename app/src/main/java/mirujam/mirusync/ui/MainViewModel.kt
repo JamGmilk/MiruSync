@@ -19,6 +19,7 @@ import mirujam.mirusync.domain.SyncRepository
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
+import mirujam.mirusync.domain.model.SyncMode
 import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
 import mirujam.mirusync.domain.model.SyncPreviewResult
@@ -103,16 +104,24 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         when (action) {
             MainAction.RemoveTask -> mutable.update { it.copy(confirmation = Confirmation.REMOVE_TASK, password = "") }
             MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
-            is MainAction.UpdatePassword -> if (current.scan?.complete == true) mutable.update { it.copy(password = action.password) }
+            is MainAction.UpdatePassword -> if (current.scan?.let { it.complete || it.partialUploadAvailable } == true) {
+                mutable.update { it.copy(password = action.password) }
+            }
             is MainAction.PickSource -> picker = action
             is MainAction.SourcePicked -> picked(action, current)
             is MainAction.RemoveSource -> mutable.update { state ->
                 state.copy(removing = state.sources.singleOrNull { it.sourceId == action.sourceId })
             }
             MainAction.Scan -> if (current.sources.isNotEmpty()) scan()
-            MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current.password)) preview(current)
-            MainAction.Execute -> if (preparedPreview != null && hasPassword(current.password)) {
-                mutable.update { it.copy(confirmation = Confirmation.EXECUTION) }
+            MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current.password)) preview(current, SyncMode.MIRROR)
+            MainAction.PreviewPartialUpload -> if (current.scan?.partialUploadAvailable == true && hasPassword(current.password)) {
+                preview(current, SyncMode.PARTIAL_UPLOAD)
+            }
+            MainAction.Execute -> preparedPreview?.let { prepared ->
+                if (hasPassword(current.password)) {
+                    val confirmation = if (prepared.plan.mode == SyncMode.PARTIAL_UPLOAD) Confirmation.PARTIAL_UPLOAD else Confirmation.EXECUTION
+                    mutable.update { it.copy(confirmation = confirmation) }
+                }
             }
             else -> Unit
         }
@@ -209,7 +218,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         val result = repository.scan { progress -> mutable.update { it.copy(scanProgress = progress.displayText()) } }
         currentCoroutineContext().ensureActive()
         val summary = withContext(Dispatchers.Default) { result.toScanUiState() }
-        scannedSnapshot = result.takeIf { it.complete }
+        scannedSnapshot = result.takeIf { summary.complete || summary.partialUploadAvailable }
         mutable.update { it.copy(sources = result.sources, scan = summary) }
     }
 
@@ -222,14 +231,18 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             sample = files.take(8).map { ScannedFileUiModel(it.relativePath, it.size) },
             knownBytes = bytes,
             unknownSizes = unknown,
-            complete = complete, errors = errors, visitedDirectories = visitedDirectories
+            complete = complete,
+            partialUploadAvailable = participatingSources(SyncMode.PARTIAL_UPLOAD) != null,
+            errors = skippedSources, visitedDirectories = visitedDirectories
         )
     }
 
     private fun clearPreparedSync() {
+        val discarded = preparedPreview?.plan
         preparedPreview = null
         scannedSnapshot = null
         mutable.update { it.copy(preview = null, scan = null) }
+        if (discarded != null) viewModelScope.launch { repository.discardPreview(discarded) }
     }
 
     private fun hasPassword(password: String): Boolean {
@@ -249,7 +262,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         }
     }
 
-    private fun preview(current: MainUiState) {
+    private fun preview(current: MainUiState, mode: SyncMode) {
         val scan = preparedPreview?.snapshot ?: scannedSnapshot ?: return
         preparedPreview = null
         scannedSnapshot = null
@@ -257,12 +270,12 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         run(Operation.PREVIEWING, "读取远端清单失败，请重试") {
             mutable.update { it.copy(syncStatus = "正在读取远端清单…") }
             current.settings.connect(current.password) { connection ->
-                val result = repository.preview(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot))
-                currentCoroutineContext().ensureActive()
+                val result = repository.preview(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot), mode)
                 when (result) {
                     is RepositoryResult.Success -> {
-                        val summary = withContext(Dispatchers.Default) { result.value.toUiState() }
                         preparedPreview = PreparedPreview(scan, result.value)
+                        currentCoroutineContext().ensureActive()
+                        val summary = withContext(Dispatchers.Default) { result.value.toUiState() }
                         mutable.update { it.copy(preview = summary, syncStatus = null) }
                     }
                     is RepositoryResult.Failure -> {
@@ -276,11 +289,13 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
 
     private fun confirm(current: MainUiState) {
         val (scan, plan) = preparedPreview ?: return
+        if ((plan.mode == SyncMode.PARTIAL_UPLOAD) != (current.confirmation == Confirmation.PARTIAL_UPLOAD)) return
         val approved = current.confirmation == Confirmation.BULK_DELETE
         if (plan.requiresBulkDeleteConfirmation && !approved) {
             mutable.update { it.copy(confirmation = Confirmation.BULK_DELETE) }
             return
         }
+        preparedPreview = null // The repository will consume this exact token under the execution lock.
         clearPreparedSync()
         mutable.update {
             it.copy(confirmation = Confirmation.NONE, syncStatus = "正在启动同步…")
@@ -292,11 +307,20 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                 }
                 when (result) {
                     is RepositoryResult.Success -> with(result.value) {
-                        val title = if (failed == 0) "同步成功" else "部分完成"
-                        val text = "$title：上传 $uploaded，跳过 $skipped，回收站 $quarantined，失败 $failed，已确认写入 $bytesSent 字节"
-                        mutable.update { it.copy(syncStatus = text) }
+                        val title = when (status) {
+                            "SUCCESS" -> "同步成功"
+                            "FAILED" -> "执行失败"
+                            else -> "部分完成"
+                        }
+                        val path = problemPath?.let { "（$it）" }.orEmpty()
+                        mutable.update { it.copy(syncStatus = "$title：${summary()}$path") }
                     }
-                    is RepositoryResult.Failure -> mutable.update { it.copy(message = result.message, syncStatus = null) }
+                    is RepositoryResult.Failure -> {
+                        val scope = if (plan.mode == SyncMode.PARTIAL_UPLOAD) {
+                            "；仅上传未完成。预览跳过来源：${plan.skippedSources.joinToString("；")}"
+                        } else ""
+                        mutable.update { it.copy(message = result.message + scope, syncStatus = null) }
+                    }
                 }
             }
             refreshRun()
@@ -324,7 +348,8 @@ private fun SyncPreviewResult.toUiState() = SyncPreviewUiState(
     quarantineCount = quarantineCount,
     bulkDeleteThreshold = bulkDeleteThreshold,
     requiresBulkDeleteConfirmation = requiresBulkDeleteConfirmation,
-    targetWillBeCreated = targetWillBeCreated
+    targetWillBeCreated = targetWillBeCreated,
+    skippedSources = skippedSources
 )
 
 private suspend fun ServerSettings.connect(password: String, block: suspend (ServerConnection) -> Unit) {

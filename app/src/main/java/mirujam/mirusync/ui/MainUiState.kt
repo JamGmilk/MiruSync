@@ -13,6 +13,7 @@ data class SourceScanUiState(
     val knownBytes: Long,
     val unknownSizes: Int,
     val complete: Boolean,
+    val partialUploadAvailable: Boolean,
     val errors: List<String>,
     val visitedDirectories: Int
 )
@@ -31,15 +32,18 @@ data class SyncPreviewUiState(
     val quarantineCount: Int,
     val bulkDeleteThreshold: Int,
     val requiresBulkDeleteConfirmation: Boolean,
-    val targetWillBeCreated: Boolean
-)
+    val targetWillBeCreated: Boolean,
+    val skippedSources: List<String>
+) {
+    val partialUpload get() = skippedSources.isNotEmpty()
+}
 
 data class SourceDraft(val uri: String, val label: String, val alias: String, val reauthorizeId: String?)
 
 data class ConnectionStatus(val message: String, val succeeded: Boolean)
 
 enum class Operation { LOADING, LOAD_FAILED, IDLE, SAVING, TESTING, SCANNING, PREVIEWING, EXECUTING }
-enum class Confirmation { NONE, EXECUTION, BULK_DELETE, REMOVE_TASK }
+enum class Confirmation { NONE, EXECUTION, PARTIAL_UPLOAD, BULK_DELETE, REMOVE_TASK }
 
 data class MainUiState(
     val settings: ServerSettings = ServerSettings(),
@@ -82,6 +86,7 @@ sealed interface MainAction {
     data object DismissRemoveTask : MainAction
     data object Scan : MainAction
     data object Preview : MainAction
+    data object PreviewPartialUpload : MainAction
     data object Execute : MainAction
     data object CancelOperation : MainAction
     data object ConfirmExecution : MainAction

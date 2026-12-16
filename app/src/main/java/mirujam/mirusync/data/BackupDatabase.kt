@@ -44,7 +44,7 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         if (!db.isReadOnly) {
-            db.execSQL("UPDATE runs SET status='INTERRUPTED', summary='运行中断；已提交记录保留，未确认操作需对账' WHERE status='RUNNING'")
+            db.execSQL("UPDATE runs SET status='INTERRUPTED', summary='运行中断；已提交记录保留，未确认操作需对账；' || summary WHERE status='RUNNING'")
         }
     }
 
@@ -112,13 +112,13 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
         check(deleted == 1) { "Expected to remove one synced file record" }
     }
 
-    internal fun startRun(id: String, taskKey: String) {
+    internal fun startRun(id: String, taskKey: String, scope: String) {
         writableDatabase.insertOrThrow("runs", null, ContentValues().apply {
             put("id", id)
             put("task_key", taskKey)
             put("started", System.currentTimeMillis())
             put("status", "RUNNING")
-            put("summary", "同步进行中")
+            put("summary", scope)
         })
     }
 
