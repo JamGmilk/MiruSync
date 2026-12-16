@@ -6,8 +6,8 @@
 - UI 采用 MVVM + 单向数据流：`MainActivity` 负责 Compose 渲染和平台 Activity Result（SAF 目录选择）；`MainViewModel` 暴露不可变 `StateFlow<MainUiState>` 并通过 `MainAction` 处理用户事件；`AndroidSyncRepository` 封装 SAF、SQLite、SMB 和同步编排。
 - ViewModel 使用 `viewModelScope` 执行可取消工作，Compose 使用 `collectAsStateWithLifecycle()` 收集页面状态。用户操作通过 `MainAction` 进入 ViewModel，ViewModel 发布不可变 `StateFlow<MainUiState>`；服务器表单草稿也属于 UI state，密码只存在内存，不进入持久设置。
 - ViewModel 通过构造参数接收 domain 层的 `SyncRepository` 端口，由 `MainViewModelFactory` 注入 Android data 实现；进程级 `SyncRepositoryProvider` 惰性共享 Repository（及其 `BackupDatabase`），避免每个 Factory/ViewModel 重复构造数据库。共享资源不由 ViewModel 关闭。接口使用 `domain.model` 中的应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 只转发选择结果，数据层 `SourceSelection` 在 I/O dispatcher 上负责 SAF 读取授权、来源重叠检查与保存。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
-- `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通确认和大量移除二次确认。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。`pendingPlan` 仅在 `StateFlow.update` 外赋值，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
-- `SyncExecutor` 将扫描和远端清单映射为领域输入。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。预览校验并绑定最新的已持久化扫描 ID，执行消费一次性预览。含回收站操作时在执行锁及配置锁内复扫，按路径与元数据比较文件和目录集合（忽略顺序与新 ID），重读远端和记录并重算整个计划；移除阶段再复核候选，在每次 rename 前重新确认本地证据。锁内使用不再获取配置锁的扫描入口。快照目前也留在 ViewModel 内存，页面只拿简要统计；锁与审批不跨进程。
+- `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通确认和大量移除二次确认。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。已预览的计划与对应快照作为一对在 `StateFlow.update` 外保存，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
+- `SyncExecutor` 直接把平台无关快照和远端清单传给规划器，不复制整批文件元数据。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。预览校验并绑定最新的已持久化扫描 ID，执行消费一次性预览。含回收站操作时在执行锁及配置锁内复扫，按路径与元数据比较文件和目录集合（忽略顺序与新 ID），重读远端和记录并重算整个计划；移除阶段再复核候选，在每次 rename 前重新确认本地证据。锁内使用不再获取配置锁的扫描入口。快照目前也留在 ViewModel 内存，页面只拿简要统计；锁与审批不跨进程。
 - 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。SQLite v6 已实现操作日志和进程中断恢复；未引入 Room。
 - Kotlin、Jetpack Compose、Gradle Kotlin DSL；namespace 与 application ID 为 `mirujam.mirusync`，`minSdk = 30`、`targetSdk = 37`、Java source/target compatibility 为 11，具体版本以 Gradle 配置为准。
 - 依赖版本集中在 `gradle/libs.versions.toml`。SMBJ 0.15.0 当前用于 SMB 连接和文件操作；库能力不等于目标 NAS 已通过实机兼容验证。
@@ -35,10 +35,10 @@ SQLite：任务运行记录、文件操作日志与只读对账
 
 保留单模块、单屏 ViewModel、`MainAction`、只读 `StateFlow`、手动注入和 `SyncRepository` 接口。`SyncPlanner` 处理文件差异，`SyncPlanning` 处理任务范围及批准条件，`SyncExecutionGate` 负责互斥。三者各有独立规则，继续保留。
 
-以下是下一轮调整方向，交付顺序见[开发路线](IMPLEMENTATION_PLAN.md)。
+以下总结本轮取舍及后续方向；验证状态见[开发路线](IMPLEMENTATION_PLAN.md)。
 
 - **来源配置**由 Repository 统一读写。增删操作读取最新配置，串行校验并保存，成功后返回已保存列表。授权状态单独查询，ViewModel 不再传回缓存列表覆盖存储。出现多页面或后台写入后再考虑用 Flow 观察配置和运行记录。
-- **快照与模型**在 SAF 边界生成平台无关的 `SyncSnapshot`，保留来源身份、文档标识及可空元数据。预览和执行直接消费快照，打开文件时再解析 URI。保留规划需要的精简输入，合并字段和含义相同的 `ExecutionSummary` 与 `SyncExecutionResult`。
+- **快照与模型**在 SAF 边界生成平台无关的 `SyncSnapshot`，保留来源身份、文档标识及可空元数据。预览和执行直接消费快照，打开文件时再解析已持久化的文档 URI。规划只读取所需的元数据字段，执行统一返回 `SyncExecutionResult`。
 - **页面状态**让已预览的计划与对应快照一起失效。完整数据留在内部，页面接收摘要和操作明细。加载失败由操作结果决定，提示文本仅供展示。按需提取编辑、确认等事件处理函数和私有 Composable。
 - **错误与进度**显式映射协议错误，保留授权失效、目标冲突、计划变化和网络失败等分类。数据层报告阶段与数量，UI 负责文案。大集合统计及映射在后台完成。
 - **按需求选型**先用现有 SQLite 实现约束、事务和迁移。查询和迁移复杂度增加时评估 Room，配置需要响应式更新时评估 DataStore。出现自动同步需求时评估 WorkManager。多个入口复用复杂流程时再提取 UseCase。暂不引入多模块、DI 框架或逐方法转发层。
@@ -63,7 +63,7 @@ mirujam.mirusync/
 - 成功后以 `takePersistableUriPermission` 保存读取授权。镜像源不请求写授权。保存 tree URI 与展示信息，不把临时路径假设成可重启访问的文件路径。
 - 当前通过 `DocumentsContract` 递归查询每层条目，读取 document ID、display name、MIME、size、last modified；大小或修改时间可为空。查询逐层执行，检查 Android `DocumentsContract` 的 `EXTRA_LOADING`、`EXTRA_ERROR`、`EXTRA_INFO` 及 `ContentResolver.EXTRA_TOTAL_COUNT`。存在加载、错误、可能缺项的提示或未知/不匹配总数时要求重扫；不推测 provider 私有分页协议，也无法识别 provider 未报告的遗漏。
 - 当前扫描器保存 document URI，执行上传时使用 `ContentResolver.openInputStream` 读取；禁止将 URI 转成 `File` 路径后假定可访问。未来若增加独立数据源抽象，可封装为 `SourceDocument`。
-- 扫描在 I/O dispatcher 进行；`ScanStore` 以 256 条为批写入文件和目录，最后事务将来源扫描发布为 `COMPLETE`。保留最新尝试及最后成功版本；下次扫描将遗留的 `SCANNING` 标为中断，并清理非当前任务或已移除来源的扫描。历史版本不作为执行证据。规划仍将快照和索引读入内存，万级文件尚未剖析。
+- 扫描在 I/O dispatcher 进行；`ScanStore` 以 256 条为批写入文件和目录，最后事务将来源扫描发布为 `COMPLETE`。保留最新尝试及最后成功版本；下次扫描将遗留的 `SCANNING` 标为中断，并清理非当前任务或已移除来源的扫描。历史版本不作为执行证据。规划仍将快照和索引读入内存；已有万级纯 JVM planner 数据，设备端峰值内存未实测。
 - 对 SAF 不宣称存在通用可靠的增量目录变更通知。每次同步可重枚举树并与本地数据库比较；重枚举不等于重新传输文件。
 - 无法取得修改时间时用大小辅助；属性相同但内容可能变更时，按策略做 SHA-256 校验或提供完整验证。内容流只读取一次时可边读边哈希。
 - Android 11 对某些位置（例如存储根、部分特殊目录）施加系统选择器限制；遇到不能选择的目录时解释并提供可行路径，不申请 `MANAGE_EXTERNAL_STORAGE` 作为默认绕过方案。
