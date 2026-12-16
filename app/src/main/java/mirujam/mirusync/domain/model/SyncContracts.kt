@@ -15,7 +15,10 @@ data class SyncSnapshot(
     val complete: Boolean,
     val errors: List<String>,
     val visitedDirectories: Int,
-    val sources: List<SourceRoot>
+    val sources: List<SourceRoot>,
+    val scanIds: Map<String, String>,
+    val directories: List<SyncFile>,
+    val configRevision: Long
 )
 
 data class SourceRoot(

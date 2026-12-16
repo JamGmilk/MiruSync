@@ -7,7 +7,7 @@
 - ViewModel 使用 `viewModelScope` 执行可取消工作，Compose 使用 `collectAsStateWithLifecycle()` 收集页面状态。用户操作通过 `MainAction` 进入 ViewModel，ViewModel 发布不可变 `StateFlow<MainUiState>`；服务器表单草稿也属于 UI state，密码只存在内存，不进入持久设置。
 - ViewModel 通过构造参数接收 domain 层的 `SyncRepository` 端口，由 `MainViewModelFactory` 注入 Android data 实现；进程级 `SyncRepositoryProvider` 惰性共享 Repository（及其 `BackupDatabase`），避免每个 Factory/ViewModel 重复构造数据库。共享资源不由 ViewModel 关闭。接口使用 `domain.model` 中的应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 只转发选择结果，数据层 `SourceSelection` 在 I/O dispatcher 上负责 SAF 读取授权、来源重叠检查与保存。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
 - `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通确认和大量移除二次确认。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。`pendingPlan` 仅在 `StateFlow.update` 外赋值，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
-- `SyncExecutor` 将扫描和远端清单映射为领域输入。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。执行使用同一份内存扫描快照，重新读取远端清单和数据库记录并重算，核对整个领域结果和独立的二次批准后才允许远端写入。执行入口的进程内互斥仅针对当前单任务 repository 实例，不扩展为多任务调度。扫描快照留在 ViewModel 内存，页面只拿统计及最多 8 条文件样例。页面串行化不是跨实例运行锁，也不提供进程恢复。
+- `SyncExecutor` 将扫描和远端清单映射为领域输入。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。预览校验并绑定最新的已持久化扫描 ID，执行消费一次性预览。含回收站操作时在执行锁及配置锁内复扫，按路径与元数据比较文件和目录集合（忽略顺序与新 ID），重读远端和记录并重算整个计划；移除阶段再复核候选，在每次 rename 前重新确认本地证据。锁内使用不再获取配置锁的扫描入口。快照目前也留在 ViewModel 内存，页面只拿简要统计；锁与审批不跨进程。
 - 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。Room schema、operation journal 与进程死亡恢复尚未实现。
 - Kotlin、Jetpack Compose、Gradle Kotlin DSL；namespace 与 application ID 为 `mirujam.mirusync`，`minSdk = 30`、`targetSdk = 37`、Java source/target compatibility 为 11，具体版本以 Gradle 配置为准。
 - 依赖版本集中在 `gradle/libs.versions.toml`。SMBJ 0.15.0 当前用于 SMB 连接和文件操作；库能力不等于目标 NAS 已通过实机兼容验证。
@@ -26,7 +26,7 @@ Compose UI (MainActivity)
             ├── SyncExecutor + SQLiteOpenHelper
             └── SmbRemoteStorage (SMBJ 0.15.0)
 
-待完善：来源身份、持久化扫描、操作日志与中断对账
+待完善：操作日志与中断对账
 ```
 
 差异算法不依赖 SMBJ 类型，SMB 调用集中在 `SmbRemoteStorage`。当前实现尚未抽象通用 `RemoteStorage` 接口，也未验证所有 NAS 对 SMB rename/replace 的行为；设备兼容性结论必须通过目标服务器实测后记录。
@@ -61,9 +61,9 @@ mirujam.mirusync/
 
 - 使用 `ACTION_OPEN_DOCUMENT_TREE`（Compose 可用 Activity Result 封装）选择用户明确指定的文件夹。
 - 成功后以 `takePersistableUriPermission` 保存读取授权。镜像源不请求写授权。保存 tree URI 与展示信息，不把临时路径假设成可重启访问的文件路径。
-- 当前通过 `DocumentsContract` 递归查询每层条目，读取 document ID、display name、MIME、size、last modified；大小或修改时间可为空。查询逐层执行且可取消，但未实现分页；扫描结果与每个目录条目暂存于内存。
+- 当前通过 `DocumentsContract` 递归查询每层条目，读取 document ID、display name、MIME、size、last modified；大小或修改时间可为空。查询逐层执行，检查 Android `DocumentsContract` 的 `EXTRA_LOADING`、`EXTRA_ERROR`、`EXTRA_INFO` 及 `ContentResolver.EXTRA_TOTAL_COUNT`。存在加载、错误、可能缺项的提示或未知/不匹配总数时要求重扫；不推测 provider 私有分页协议，也无法识别 provider 未报告的遗漏。
 - 当前扫描器保存 document URI，执行上传时使用 `ContentResolver.openInputStream` 读取；禁止将 URI 转成 `File` 路径后假定可访问。未来若增加独立数据源抽象，可封装为 `SourceDocument`。
-- 当前 scanner 在 I/O dispatcher 扫描，但将完整文件列表保留在内存，执行期间还会建立路径索引；尚未实现数据库分批写入或 10,000 项内存剖析。目标是后续引入分页/分批持久化，不能把此目标视为当前能力。
+- 扫描在 I/O dispatcher 进行；`ScanStore` 以 256 条为批写入文件和目录，最后事务将来源扫描发布为 `COMPLETE`。保留最新尝试及最后成功版本；下次扫描将遗留的 `SCANNING` 标为中断，并清理非当前任务或已移除来源的扫描。历史版本不作为执行证据。规划仍将快照和索引读入内存，万级文件尚未剖析。
 - 对 SAF 不宣称存在通用可靠的增量目录变更通知。每次同步可重枚举树并与本地数据库比较；重枚举不等于重新传输文件。
 - 无法取得修改时间时用大小辅助；属性相同但内容可能变更时，按策略做 SHA-256 校验或提供完整验证。内容流只读取一次时可边读边哈希。
 - Android 11 对某些位置（例如存储根、部分特殊目录）施加系统选择器限制；遇到不能选择的目录时解释并提供可行路径，不申请 `MANAGE_EXTERNAL_STORAGE` 作为默认绕过方案。

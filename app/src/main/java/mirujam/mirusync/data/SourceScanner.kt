@@ -1,100 +1,138 @@
 package mirujam.mirusync.data
 
 import android.content.ContentResolver
+import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
+import android.provider.DocumentsContract.Document
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 
-/** Read-only SAF scan. A result is complete only when every reachable directory query succeeds. */
-data class SourceDocument(val relativePath: String, val size: Long?, val modifiedMillis: Long?, val documentId: String? = null, val documentUri: Uri? = null)
-
-data class SourceScanResult(
-    val files: List<SourceDocument>,
-    val complete: Boolean,
-    val errors: List<String>,
-    val visitedDirectories: Int
+internal data class SourceDocument(
+    val path: String, val id: String, val uri: String, val directory: Boolean,
+    val size: Long?, val modified: Long?
 )
 
-class SourceScanner(private val resolver: ContentResolver) {
-    suspend fun scan(treeUri: Uri, onProgress: suspend (Int, Int) -> Unit = { _, _ -> }): SourceScanResult = withContext(Dispatchers.IO) {
-        val files = mutableListOf<SourceDocument>()
-        val errors = mutableListOf<String>()
-        var visited = 0
-        var processedFiles = 0
-        val rootId = try {
-            DocumentsContract.getTreeDocumentId(treeUri)
-        } catch (e: Exception) {
-            return@withContext SourceScanResult(emptyList(), false, listOf("无法读取目录授权"), 0)
-        }
-        val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
-        val rootName = displayName(rootUri) ?: "所选目录"
+internal data class SourceScanResult(val errors: List<String>, val visitedDirectories: Int)
+
+/** Streaming, read-only SAF enumeration. Caller owns the IO dispatcher and the staging scan. */
+internal class SourceScanner(private val resolver: ContentResolver) {
+    suspend fun scan(
+        tree: Uri,
+        onBatch: (List<SourceDocument>) -> Unit,
+        onProgress: suspend (Int, Int) -> Unit
+    ): SourceScanResult {
+        val root = DocumentsContract.getTreeDocumentId(tree)
+        val rootUri = DocumentsContract.buildDocumentUriUsingTree(tree, root)
+        if (!isDirectory(rootUri, root)) return SourceScanResult(listOf("无法验证所选目录仍然可用"), 0)
         val pending = ArrayDeque<Pair<String, String>>()
-        pending.add(rootId to "")
+        pending.add(root to "")
         val visitedIds = mutableSetOf<String>()
+        val errors = mutableListOf<String>()
+        val batch = ArrayList<SourceDocument>(256)
+        var visited = 0
+        var files = 0
+        val job = currentCoroutineContext()
+        fun flush() {
+            job.ensureActive()
+            if (batch.isNotEmpty()) onBatch(batch)
+            batch.clear()
+        }
         while (pending.isNotEmpty()) {
-            coroutineContext.ensureActive()
-            val [parentId, parentPath] = pending.removeLast()
-            if (!visitedIds.add(parentId)) {
-                errors += "目录提供程序重复返回目录标识，扫描范围无法确认"
+            job.ensureActive()
+            val (parent, path) = pending.removeLast()
+            val label = path.ifEmpty { "所选目录" }
+            if (!visitedIds.add(parent)) {
+                errors += "$label：目录标识重复，无法确认完整性"
                 continue
             }
             visited++
             try {
-                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-                val projection = arrayOf(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE,
-                    DocumentsContract.Document.COLUMN_SIZE,
-                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
-                )
-                resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                    val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    val sizeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
-                    val modifiedCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-                    while (cursor.moveToNext()) {
-                        coroutineContext.ensureActive()
-                        val name = cursor.getString(nameCol)?.takeIf { it.isNotBlank() }
-                        if (name == null || name == "." || name == ".." || name.contains('/') || name.contains('\\')) {
-                            errors += "目录中存在无效名称，已跳过一项"
-                            continue
+                val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+                val cursor = resolver.query(uri, PROJECTION, null, null, null)
+                    ?: throw Incomplete("提供程序未返回清单")
+                cursor.use {
+                    val idCol = it.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = it.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = it.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+                    val sizeCol = it.getColumnIndex(Document.COLUMN_SIZE)
+                    val modifiedCol = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
+                    it.checkCompleteness(it.count)
+                    val names = hashSetOf<String>()
+                    var rows = 0
+                    while (it.moveToNext()) {
+                        job.ensureActive()
+                        rows++
+                        val name = it.getString(nameCol)
+                        val id = it.getString(idCol)
+                        val mime = it.getString(mimeCol)
+                        if (name.isNullOrBlank() || name == "." || name == ".." || name.any { c -> c in "/\\\u0000" } ||
+                            id.isNullOrBlank() || mime.isNullOrBlank() || !names.add(name)) {
+                            throw Incomplete("存在无效或重复条目")
                         }
-                        val id = cursor.getString(idCol)
-                        val path = if (parentPath.isEmpty()) name else "$parentPath/$name"
-                        if (cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            pending.add(id to path)
-                        } else {
-                            files += SourceDocument(
-                                path,
-                                if (cursor.isNull(sizeCol)) null else cursor.getLong(sizeCol),
-                                if (cursor.isNull(modifiedCol)) null else cursor.getLong(modifiedCol),
-                                id,
-                                DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                            )
-                            processedFiles++
-                            if (processedFiles % 100 == 0) withContext(Dispatchers.Main.immediate) { onProgress(processedFiles, visited) }
+                        val directory = mime == Document.MIME_TYPE_DIR
+                        val child = if (path.isEmpty()) name else "$path/$name"
+                        if (directory) pending.add(id to child) else files++
+                        batch += SourceDocument(child, id, DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(),
+                            directory, if (directory) null else it.longOrNull(sizeCol),
+                            if (directory) null else it.longOrNull(modifiedCol))
+                        if (batch.size == 256) {
+                            flush()
+                            onProgress(files, visited)
                         }
                     }
-                } ?: run { errors += "无法读取目录：${parentPath.ifEmpty { rootName }}" }
+                    if (rows != it.count) throw Incomplete("目录条目数在读取期间变化")
+                    it.checkCompleteness(rows)
+                }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Incomplete) {
+                errors += "$label：${e.message}"
+            } catch (e: android.database.sqlite.SQLiteException) {
+                // A staging write may have failed; do not publish this scan.
+                throw e
             } catch (_: Exception) {
-                errors += "无法读取目录：${parentPath.ifEmpty { rootName }}"
+                errors += "$label：目录查询或读取失败"
             }
         }
-        withContext(Dispatchers.Main.immediate) { onProgress(processedFiles, visited) }
-        SourceScanResult(files, errors.isEmpty(), errors.distinct(), visited)
+        if (!isDirectory(rootUri, root)) errors += "所选目录在扫描期间变得不可用"
+        flush()
+        onProgress(files, visited)
+        return SourceScanResult(errors, visited)
     }
 
-    private fun displayName(uri: Uri): String? = try {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
+    private fun isDirectory(uri: Uri, id: String): Boolean = resolver.query(
+        uri, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE), null, null, null
+    )?.use { cursor ->
+        cursor.checkCompleteness(cursor.count)
+        cursor.count == 1 && cursor.moveToFirst() &&
+            cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)) == id &&
+            cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)) == Document.MIME_TYPE_DIR
+    } ?: false
+
+    @Suppress("DEPRECATION") // Inspect raw extra types so malformed provider flags fail closed.
+    private fun Cursor.checkCompleteness(rows: Int) {
+        val flags = extras
+        // EXTRA_INFO can explicitly mean that some documents are unavailable. No portable way
+        // exists to distinguish that case from purely informational provider text.
+        if (flags.containsKey(DocumentsContract.EXTRA_LOADING) && flags[DocumentsContract.EXTRA_LOADING] != false)
+            throw Incomplete("目录仍在加载或加载状态无效，请稍后重新扫描")
+        if (flags.containsKey(DocumentsContract.EXTRA_ERROR)) throw Incomplete("提供程序报告目录错误")
+        if (flags.containsKey(DocumentsContract.EXTRA_INFO)) throw Incomplete("提供程序提示目录可能不完整")
+        if (flags.containsKey(ContentResolver.EXTRA_TOTAL_COUNT)) {
+            val total = flags[ContentResolver.EXTRA_TOTAL_COUNT]
+            val count = when (total) { is Int -> total.toLong(); is Long -> total; else -> null }
+            if (count != rows.toLong()) throw Incomplete("无法验证目录总数或清单仅返回部分条目")
         }
-    } catch (_: Exception) { null }
+    }
+
+    private fun Cursor.longOrNull(index: Int) = if (index < 0 || isNull(index)) null else getLong(index)
+
+    private class Incomplete(message: String) : Exception(message)
+
+    private companion object {
+        val PROJECTION = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
+    }
 }

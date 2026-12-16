@@ -7,7 +7,7 @@ fun taskKey(host: String, port: String, share: String, root: String): String =
 /** Previously verified object owned by this task. Remote-only entries never appear here. */
 data class SyncedRecord(val relativePath: String, val size: Long?, val modifiedMillis: Long?, val sha256: String?, val sourceId: String)
 data class ScannedFile(val relativePath: String, val size: Long?, val modifiedMillis: Long?)
-data class RemoteFile(val relativePath: String, val size: Long?)
+data class RemoteFile(val relativePath: String, val size: Long?, val directory: Boolean = false)
 
 enum class PlannedAction { UPLOAD, SKIP, QUARANTINE, CONFLICT }
 data class PlannedOperation(val relativePath: String, val action: PlannedAction, val reason: String)
@@ -24,50 +24,63 @@ object SyncPlanner {
         scanComplete: Boolean,
         previousRecords: List<SyncedRecord>,
         remoteFiles: List<RemoteFile>,
-        sourceAvailable: Boolean = true
+        sourceAvailable: Boolean = true,
+        localDirectories: List<String> = emptyList()
     ): SyncPlan {
+        val localPaths = scannedFiles.map { it.relativePath } + localDirectories
+        val normalizedRemote = remoteFiles.mapNotNull { entry -> normalize(entry.relativePath)?.let { it to entry } }
+        val prefixes = mutableMapOf<String, String>()
+        val conflictKeys = hashSetOf<String>()
+        for (raw in localPaths + remoteFiles.map { it.relativePath }) {
+            val path = normalize(raw) ?: continue
+            var prefix = ""
+            for (part in path.split('/')) {
+                prefix = if (prefix.isEmpty()) part else "$prefix/$part"
+                val key = prefix.lowercase()
+                val previous = prefixes.putIfAbsent(key, prefix)
+                if (previous != null && previous != prefix) conflictKeys += key
+            }
+        }
+        for (entries in listOf(localPaths, normalizedRemote.map { it.first })) {
+            entries.groupingBy { it.lowercase() }.eachCount().filterValues { it > 1 }.keys.let(conflictKeys::addAll)
+        }
+        val localFiles = scannedFiles.mapNotNull { normalize(it.relativePath)?.lowercase() }.toHashSet()
+        val localDirs = localDirectories.mapNotNull { normalize(it)?.lowercase() }.toHashSet()
+        val requiredDirectories = localPaths.mapNotNull(::normalize).flatMap { path ->
+            generateSequence(path.substringBeforeLast('/', "")) { it.substringBeforeLast('/', "") }
+                .takeWhile { it.isNotEmpty() }.map { it.lowercase() }.toList()
+        }.toHashSet()
+        for ((path, remote) in normalizedRemote) {
+            val key = path.lowercase()
+            if ((remote.directory && key in localFiles) || (!remote.directory && key in localDirs)) conflictKeys += key
+            if (!remote.directory && key in requiredDirectories) conflictKeys += key
+        }
+        fun conflicts(path: String): Boolean {
+            var key = path.lowercase()
+            while (key.isNotEmpty()) {
+                if (key in conflictKeys) return true
+                key = key.substringBeforeLast('/', "")
+            }
+            return false
+        }
         val operations = mutableListOf<PlannedOperation>()
+        val reported = hashSetOf<String>()
+        fun report(path: String) {
+            if (reported.add(path)) operations += PlannedOperation(path, PlannedAction.CONFLICT, "目标路径存在大小写、重名或类型冲突")
+        }
         val paths = mutableSetOf<String>()
-        val folded = mutableMapOf<String, String>()
-        val caseConflicts = mutableSetOf<String>()
-        val current = mutableMapOf<String, ScannedFile>()
-        var safeForDeletion = scanComplete && sourceAvailable
+        var safeForDeletion = scanComplete && sourceAvailable && conflictKeys.isEmpty() &&
+            normalizedRemote.size == remoteFiles.size && localPaths.all { normalize(it) != null }
+        (localPaths + normalizedRemote.map { it.first }).filter(::conflicts).forEach(::report)
+        val remoteByPath = normalizedRemote.filter { !it.second.directory && !conflicts(it.first) }.toMap()
+        val records = previousRecords.mapNotNull { record -> normalize(record.relativePath)?.let { it to record } }.toMap()
         for (file in scannedFiles) {
             val path = normalize(file.relativePath) ?: run {
-                operations += PlannedOperation(file.relativePath, PlannedAction.SKIP, "路径包含非法组件")
-                safeForDeletion = false
-                continue
-            }
-            val priorCasePath = folded.putIfAbsent(path.lowercase(), path)
-            if (priorCasePath != null) {
-                caseConflicts += priorCasePath
-                caseConflicts += path
-                current.remove(priorCasePath)
-                current.remove(path)
-                operations.removeAll { it.relativePath == priorCasePath }
-                operations += PlannedOperation(priorCasePath, PlannedAction.CONFLICT, "目标文件系统可能存在大小写冲突")
-                operations += PlannedOperation(path, PlannedAction.CONFLICT, "目标文件系统可能存在大小写冲突")
-                safeForDeletion = false
+                report(file.relativePath)
                 continue
             }
             paths += path
-            current[path] = file.copy(relativePath = path)
-        }
-        val normalizedRemote = remoteFiles.mapNotNull { remote -> normalize(remote.relativePath)?.let { it to remote } }
-        val remoteCaseGroups = normalizedRemote.groupBy { it.first.lowercase() }
-        val remoteConflicts = remoteCaseGroups.filter { (key, entries) ->
-            entries.size > 1 || (key in folded && folded[key] != entries.single().first)
-        }.values.flatten().map { it.first }.toSet()
-        if (remoteConflicts.isNotEmpty()) safeForDeletion = false
-        remoteConflicts.forEach { path -> operations += PlannedOperation(path, PlannedAction.CONFLICT, "远端存在大小写冲突，停止相关操作") }
-        val remoteByPath = normalizedRemote.filter { it.first !in remoteConflicts }.toMap()
-        val records = previousRecords.mapNotNull { record -> normalize(record.relativePath)?.let { it to record } }.toMap()
-        for ([path, file] in current.filterKeys { it !in caseConflicts }) {
-            if (path in remoteConflicts) continue
-            if (path.lowercase() in remoteCaseGroups && path !in remoteByPath) {
-                operations += PlannedOperation(path, PlannedAction.CONFLICT, "远端存在大小写冲突，保留原文件")
-                continue
-            }
+            if (conflicts(path)) continue
             val previous = records[path]
             val remote = remoteByPath[path]
             operations += when {

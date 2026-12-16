@@ -7,7 +7,8 @@ data class SyncPreviewResult(
     val taskKey: String,
     val sources: Set<SourceRoot>,
     val bulkDeleteThreshold: Int,
-    val targetWillBeCreated: Boolean
+    val targetWillBeCreated: Boolean,
+    val scanIds: Map<String, String>
 ) {
     val operations get() = plan.operations
     val quarantineCount = plan.quarantines

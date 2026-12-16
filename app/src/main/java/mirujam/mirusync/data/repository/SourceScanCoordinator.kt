@@ -1,37 +1,75 @@
 package mirujam.mirusync.data.repository
 
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import mirujam.mirusync.data.ScanStore
 import mirujam.mirusync.data.SourceScanner
 import mirujam.mirusync.domain.model.SourceRoot
 import mirujam.mirusync.domain.model.SyncFile
 import mirujam.mirusync.domain.model.SyncSnapshot
 
-/** Capture the configured mapping even for empty and inaccessible sources. */
-internal class SourceScanCoordinator(private val scanner: SourceScanner) {
-    suspend fun scan(sources: List<SourceRoot>, onProgress: suspend (String) -> Unit): SyncSnapshot {
-        val files = mutableListOf<SyncFile>()
+/** Called with configuration locked; never calls back into a locking repository method. */
+internal class SourceScanCoordinator(private val scanner: SourceScanner, private val store: ScanStore) {
+    suspend fun scan(
+        task: String, sources: List<SourceRoot>, revision: Long,
+        stillGranted: (SourceRoot) -> Boolean, onProgress: suspend (String) -> Unit
+    ): SyncSnapshot {
+        store.prepare(task, sources)
+        val ids = linkedMapOf<String, String>()
         val errors = mutableListOf<String>()
         var visited = 0
-        var complete = sources.isNotEmpty()
         for (source in sources) {
-            if (!source.hasReadPermission) {
-                errors += "${source.alias}：需要重新授权，请重新选择原目录"
-                complete = false
-                continue
+            currentCoroutineContext().ensureActive()
+            val id = store.begin(task, source)
+            ids[source.sourceId] = id
+            val problems = try {
+                if (!source.hasReadPermission || !stillGranted(source)) {
+                    listOf("需要重新授权，请重新选择原目录")
+                } else {
+                    val result = scanner.scan(Uri.parse(source.uri), { store.append(id, it) }) { count, directories ->
+                        onProgress("${source.alias}：已发现 $count 个文件，遍历 $directories 个目录")
+                    }
+                    visited += result.visitedDirectories
+                    result.errors + if (stillGranted(source)) emptyList() else listOf("读取授权已失效")
+                }.also { currentCoroutineContext().ensureActive() }
+            } catch (e: CancellationException) {
+                try { store.finish(task, source, id, "CANCELLED", "扫描已取消") }
+                catch (failure: Exception) { e.addSuppressed(failure) }
+                throw e
+            } catch (_: Exception) {
+                listOf("遍历目录或保存扫描失败")
             }
-            val result = scanner.scan(Uri.parse(source.uri)) { count, directories ->
-                onProgress("${source.alias}：已发现 $count 个文件，遍历 $directories 个目录")
-            }
-            if (!result.complete) complete = false
-            visited += result.visitedDirectories
-            result.errors.mapTo(errors) { "${source.alias}: $it" }
-            result.files.mapTo(files) { file ->
-                SyncFile(
-                    "${source.alias}/${file.relativePath}", file.size, file.modifiedMillis,
-                    file.documentUri?.toString(), source.sourceId, file.documentId
-                )
-            }
+            store.finish(task, source, id, if (problems.isEmpty()) "COMPLETE" else "INCOMPLETE", problems.firstOrNull())
+            problems.mapTo(errors) { "${source.alias}：$it" }
         }
-        return SyncSnapshot(files, complete, errors, visited, sources)
+        val files = mutableListOf<SyncFile>()
+        val directories = mutableListOf<SyncFile>()
+        for (source in sources) {
+            currentCoroutineContext().ensureActive()
+            store.read(ids.getValue(source.sourceId), source, files, directories)
+        }
+        return SyncSnapshot(files, sources.isNotEmpty() && errors.isEmpty(), errors, visited, sources, ids, directories, revision)
+    }
+
+    fun matchesPersisted(task: String, snapshot: SyncSnapshot): Boolean {
+        if (!snapshot.complete || snapshot.errors.isNotEmpty() || snapshot.sources.isEmpty() ||
+            snapshot.scanIds.keys != snapshot.sources.mapTo(hashSetOf()) { it.sourceId }) return false
+        val files = mutableListOf<SyncFile>()
+        val directories = mutableListOf<SyncFile>()
+        for (source in snapshot.sources) {
+            val id = snapshot.scanIds.getValue(source.sourceId)
+            if (!store.latestComplete(task, source, id)) return false
+            store.read(id, source, files, directories)
+        }
+        return sameEntries(files, snapshot.files) && sameEntries(directories, snapshot.directories)
     }
 }
+
+internal fun SyncSnapshot.sameContents(other: SyncSnapshot): Boolean =
+    complete && other.complete && sources.toSet() == other.sources.toSet() &&
+        sameEntries(files, other.files) && sameEntries(directories, other.directories)
+
+private fun sameEntries(left: List<SyncFile>, right: List<SyncFile>): Boolean =
+    left.size == right.size && left.toHashSet() == right.toHashSet()

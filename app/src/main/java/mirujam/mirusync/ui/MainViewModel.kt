@@ -37,8 +37,9 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             !current.idle -> if (action == MainAction.CancelOperation &&
                 (current.syncBusy || current.operation == Operation.SCANNING)) work?.cancel()
             current.confirmation != Confirmation.NONE -> when (action) {
-                MainAction.DismissExecutionConfirmation -> mutable.update {
-                    it.copy(confirmation = Confirmation.NONE, password = "")
+                MainAction.DismissExecutionConfirmation -> {
+                    invalidatePlan(clearScan = false)
+                    mutable.update { it.copy(confirmation = Confirmation.NONE, password = "") }
                 }
                 MainAction.ConfirmExecution -> confirm(current)
                 else -> Unit

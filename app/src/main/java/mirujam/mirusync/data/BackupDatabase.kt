@@ -8,9 +8,14 @@ import android.database.sqlite.SQLiteOpenHelper
 import mirujam.mirusync.domain.SyncedRecord
 
 /** Small durable index for task-owned files; source files are never stored or modified here. */
-class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db", null, 4) {
+class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db", null, 5) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         createSyncedFiles(db)
+        ScanStore.createTables(db)
         db.execSQL("CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, started INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL)")
     }
 
@@ -21,6 +26,7 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
             2, 3 -> db.execSQL("ALTER TABLE synced_files RENAME TO synced_files_unowned")
         }
         if (oldVersion < 4) createSyncedFiles(db)
+        if (oldVersion < 5) ScanStore.createTables(db)
     }
 
     private fun createSyncedFiles(db: SQLiteDatabase) {

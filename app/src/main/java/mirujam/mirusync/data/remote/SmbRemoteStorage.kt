@@ -11,7 +11,10 @@ import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig as SmbjConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.share.DiskShare
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
@@ -20,7 +23,7 @@ import java.util.EnumSet
 import java.util.concurrent.TimeUnit
 
 data class SmbConfig(val host: String, val port: Int, val share: String, val username: String, val domain: String, val password: CharArray, val root: String)
-data class RemoteEntry(val relativePath: String, val size: Long)
+data class RemoteEntry(val relativePath: String, val size: Long?, val directory: Boolean = false)
 data class RemoteListing(val files: List<RemoteEntry>, val rootExists: Boolean)
 data class UploadedFile(val size: Long, val sha256: String)
 sealed class SmbResult<out T> {
@@ -49,12 +52,14 @@ class SmbRemoteStorage {
                 val name = entry.fileName
                 if (name == "." || name == "..") continue
                 if (relative.isEmpty() && (name == ".mirusync-trash" || name.startsWith(".mirusync-tmp-"))) continue
-                if (name.contains('/') || name.contains('\\')) continue
+                if (name.contains('/') || name.contains('\\')) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "远端清单含无效路径")
                 if ((entry.fileAttributes and 0x400L) != 0L) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "远端目录含有重解析点，清单不完整；为保护文件已停止同步")
                 val childRelative = if (relative.isEmpty()) name else "$relative/$name"
                 val childRemote = "$remotePath\\$name"
-                if ((entry.fileAttributes and 0x10L) != 0L) pending.add(childRemote to childRelative)
-                else files += RemoteEntry(childRelative, entry.endOfFile)
+                if ((entry.fileAttributes and 0x10L) != 0L) {
+                    files += RemoteEntry(childRelative, null, directory = true)
+                    pending.add(childRemote to childRelative)
+                } else files += RemoteEntry(childRelative, entry.endOfFile)
             }
         }
         SmbResult.Success(RemoteListing(files, true))
@@ -113,25 +118,16 @@ class SmbRemoteStorage {
         }
     }
 
-    suspend fun quarantine(config: SmbConfig, relativePath: String, runId: String, expectedSha256: String?): SmbResult<Unit> = withShare(config) { share ->
+    suspend fun quarantine(
+        config: SmbConfig, relativePath: String, runId: String, expectedSha256: String?,
+        stillSafe: suspend () -> Boolean
+    ): SmbResult<Unit> = withShare(config) { share ->
         val safe = safeRelative(relativePath) ?: return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "目标相对路径无效")
         val root = config.root.toSmbPath()
         val source = "$root\\${safe.replace('/', '\\')}"
         if (!share.fileExists(source)) return@withShare SmbResult.Failure(SmbResult.Category.TARGET_MISSING, "远端文件已不存在")
         if (expectedSha256 == null) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "没有远端内容摘要记录，保留文件以避免误移除")
-        val actualHash = try {
-            share.openFile(source, EnumSet.of(AccessMask.GENERIC_READ), EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL), EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE, SMB2ShareAccess.FILE_SHARE_DELETE), SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)).use { file ->
-                val digest = MessageDigest.getInstance("SHA-256")
-                file.inputStream.use { input ->
-                    val buffer = ByteArray(128 * 1024)
-                    while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
-                }
-                digest.digest().joinToString("") { "%02x".format(it) }
-            }
-        } catch (_: Exception) { return@withShare SmbResult.Failure(SmbResult.Category.NETWORK, "无法验证远端文件，已保留") }
-        if (!actualHash.equals(expectedSha256, ignoreCase = true)) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "远端内容已变化，保留文件并报告冲突")
         val trash = "$root\\.mirusync-trash\\$runId\\${safe.replace('/', '\\')}"
-        createParents(share, trash.substringBeforeLast('\\'))
         try {
             share.openFile(source, EnumSet.of(AccessMask.GENERIC_READ, AccessMask.DELETE), EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL), EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)).use { file ->
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -140,10 +136,16 @@ class SmbRemoteStorage {
                     while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
                 }
                 val currentHash = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!currentHash.equals(expectedSha256, ignoreCase = true)) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "远端内容在验证后发生变化，保留文件")
+                if (!currentHash.equals(expectedSha256, ignoreCase = true)) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "远端内容与备份记录不符，保留文件")
+                if (!stillSafe()) return@withShare SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "本地缺失证据或授权已变化，请重新扫描预览")
+                currentCoroutineContext().ensureActive()
+                createParents(share, trash.substringBeforeLast('\\'))
+                currentCoroutineContext().ensureActive()
                 file.setFileInformation(FileRenameInformation(false, 0, trash))
             }
             SmbResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) { SmbResult.Failure(SmbResult.Category.NETWORK, "移入回收站失败；远端文件保留") }
     }
 
@@ -172,7 +174,7 @@ class SmbRemoteStorage {
 
     private fun String.toSmbPath(): String = replace('/', '\\').trim('\\')
 
-    private suspend fun <T> withShare(config: SmbConfig, block: (DiskShare) -> SmbResult<T>): SmbResult<T> = withContext(Dispatchers.IO) {
+    private suspend fun <T> withShare(config: SmbConfig, block: suspend (DiskShare) -> SmbResult<T>): SmbResult<T> = withContext(Dispatchers.IO) {
         val root = config.root.toSmbPath()
         if (config.host.isBlank() || config.share.isBlank() || config.port !in 1..65535 || safeRelative(root) == null) {
             return@withContext SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "请检查主机、端口、共享名和任务目录")
@@ -188,6 +190,8 @@ class SmbRemoteStorage {
                     else block(share)
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: IOException) {
             SmbResult.Failure(SmbResult.Category.NETWORK, "网络不可达或 SMB 连接超时")
         } catch (_: Exception) {

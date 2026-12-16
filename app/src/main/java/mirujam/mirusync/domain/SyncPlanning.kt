@@ -24,13 +24,14 @@ object SyncPlanning {
             ScannedFile(it.relativePath, it.size, it.modifiedMillis)
         }
         val plan = SyncPlanner.plan(files, scan.complete && scan.errors.isEmpty(), records, remoteFiles,
-            sourceAvailable = roots.values.all { it.hasReadPermission })
+            sourceAvailable = roots.values.all { it.hasReadPermission }, localDirectories = scan.directories.map { it.relativePath })
         return SyncPreviewResult(
             plan = plan,
             taskKey = taskKey,
             sources = scan.sources.toSet(),
             bulkDeleteThreshold = maxOf(20, (records.size * 0.05).toInt()),
-            targetWillBeCreated = !rootExists
+            targetWillBeCreated = !rootExists,
+            scanIds = scan.scanIds
         )
     }
 
