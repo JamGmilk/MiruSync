@@ -1,7 +1,7 @@
 package mirujam.mirusync.ui
 
 import mirujam.mirusync.domain.PlannedAction
-import mirujam.mirusync.domain.model.RunSummary
+import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
 
@@ -21,34 +21,45 @@ data class PlannedOperationUiModel(val action: PlannedAction, val relativePath: 
 
 data class SyncPreviewUiState(
     val operations: List<PlannedOperationUiModel>,
+    val additions: Int,
+    val missing: Int,
+    val blockedUpdates: Int,
+    val conflicts: Int,
+    val skips: Int,
+    val knownUploadBytes: Long,
+    val unknownUploadSizes: Int,
     val quarantineCount: Int,
     val bulkDeleteThreshold: Int,
     val requiresBulkDeleteConfirmation: Boolean,
     val targetWillBeCreated: Boolean
 )
 
+data class SourceDraft(val uri: String, val label: String, val alias: String, val reauthorizeId: String?)
+
 data class ConnectionStatus(val message: String, val succeeded: Boolean)
 
 enum class Operation { LOADING, LOAD_FAILED, IDLE, SAVING, TESTING, SCANNING, PREVIEWING, EXECUTING }
-enum class Confirmation { NONE, EXECUTION, BULK_DELETE }
+enum class Confirmation { NONE, EXECUTION, BULK_DELETE, REMOVE_TASK }
 
 data class MainUiState(
     val settings: ServerSettings = ServerSettings(),
     val editor: ServerSettings? = null,
     val password: String = "",
     val sources: List<SourceRoot> = emptyList(),
+    val sourceDraft: SourceDraft? = null,
+    val removing: SourceRoot? = null,
     val operation: Operation = Operation.LOADING,
     val confirmation: Confirmation = Confirmation.NONE,
     val scan: SourceScanUiState? = null,
     val scanProgress: String = "",
     val syncStatus: String? = null,
     val preview: SyncPreviewUiState? = null,
-    val lastRun: RunSummary? = null,
+    val history: RunHistory? = null,
     val message: String? = null,
     val connectionStatus: ConnectionStatus? = null
 ) {
     val idle get() = operation == Operation.IDLE
-    val canEdit get() = idle && confirmation == Confirmation.NONE && editor == null
+    val canEdit get() = idle && confirmation == Confirmation.NONE && editor == null && sourceDraft == null && removing == null
     val syncBusy get() = operation == Operation.PREVIEWING || operation == Operation.EXECUTING
 
     override fun toString() = "MainUiState(operation=$operation, confirmation=$confirmation)"
@@ -60,8 +71,15 @@ sealed interface MainAction {
     data object SaveDraft : MainAction
     data object ShowServerDialog : MainAction
     data object DismissServerDialog : MainAction
-    data class SourcePicked(val uri: String) : MainAction
+    data class PickSource(val reauthorizeId: String?) : MainAction
+    class SourcePicked(val uri: String?, val label: String) : MainAction
+    data class EditAlias(val alias: String) : MainAction
+    data object ConfirmSource : MainAction
+    data object DismissSource : MainAction
     data class RemoveSource(val sourceId: String) : MainAction
+    data object RemoveTask : MainAction
+    data object ConfirmRemoveTask : MainAction
+    data object DismissRemoveTask : MainAction
     data object Scan : MainAction
     data object Preview : MainAction
     data object Execute : MainAction
@@ -69,6 +87,8 @@ sealed interface MainAction {
     data object ConfirmExecution : MainAction
     data object DismissExecutionConfirmation : MainAction
     data object ClearMessage : MainAction
+    data object NetworkPermissionRequired : MainAction
+    data class NetworkPermissionResult(val granted: Boolean) : MainAction
     data object TestConnection : MainAction
     data object RetryLoad : MainAction
 }

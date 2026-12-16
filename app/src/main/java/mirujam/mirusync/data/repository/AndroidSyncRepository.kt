@@ -1,6 +1,9 @@
 package mirujam.mirusync.data.repository
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.net.Uri
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -12,12 +15,10 @@ import kotlinx.coroutines.withContext
 import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.ScanStore
 import mirujam.mirusync.data.SourceScanner
-import mirujam.mirusync.data.remote.SmbRemoteStorage
-import mirujam.mirusync.data.remote.SmbResult
 import mirujam.mirusync.data.remote.SyncExecutor
 import mirujam.mirusync.domain.SyncRepository
 import mirujam.mirusync.domain.model.RepositoryResult
-import mirujam.mirusync.domain.model.RunSummary
+import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
@@ -32,22 +33,21 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     private val sourceSelection = SourceSelection(appContext.contentResolver, settings)
     private val database = BackupDatabase(appContext)
     private val scanCoordinator = SourceScanCoordinator(SourceScanner(appContext.contentResolver), ScanStore(database))
-    private val remote = SmbRemoteStorage()
-    private val executor = SyncExecutor(appContext.contentResolver, database, remote)
+    private val executor = SyncExecutor(appContext.contentResolver, database)
     private val executionGate = SyncExecutionGate()
     private val configMutex = Mutex()
     private var configRevision = 0L // All approvals are in-process and tied to this revision.
     private var pendingPreview: SyncPreviewResult? = null // Access only under configMutex.
 
     override suspend fun loadServerSettings(): ServerSettings = withContext(Dispatchers.IO) {
-        settings.loadServerSettings()
+        configMutex.withLock { settings.loadServerSettings() }
     }
 
     override suspend fun saveServerSettings(settings: ServerSettings): Unit = withContext(Dispatchers.IO) {
         configMutex.withLock {
-            this@AndroidSyncRepository.settings.saveServerSettings(settings)
             configRevision++
             pendingPreview = null
+            this@AndroidSyncRepository.settings.saveServerSettings(settings)
         }
     }
 
@@ -61,9 +61,9 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         return settings.loadSources(grants)
     }
 
-    override suspend fun addSource(uri: String): RepositoryResult<List<SourceRoot>> = withContext(Dispatchers.IO) {
+    override suspend fun addSource(uri: String, alias: String, reauthorizeId: String?): RepositoryResult<List<SourceRoot>> = withContext(Dispatchers.IO) {
         configMutex.withLock {
-            sourceSelection.addSource(uri, currentSources()).also {
+            sourceSelection.addSource(uri, alias, reauthorizeId, currentSources()).also {
                 if (it is RepositoryResult.Success) {
                     configRevision++
                     pendingPreview = null
@@ -80,14 +80,30 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
             settings.saveSources(remaining)
             configRevision++
             pendingPreview = null
-            try {
-                appContext.contentResolver.releasePersistableUriPermission(
-                    Uri.parse(removed.uri), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: SecurityException) {
-                // The persisted grant may already have been revoked.
-            }
+            releaseReadGrant(removed)
             remaining
+        }
+    }
+
+    override suspend fun removeTask(expected: ServerSettings, sources: List<SourceRoot>): Boolean = withContext(Dispatchers.IO) {
+        configMutex.withLock {
+            val roots = currentSources()
+            if (settings.loadServerSettings() != expected || roots.toSet() != sources.toSet()) return@withLock false
+            pendingPreview = null
+            configRevision++
+            settings.removeTask()
+            roots.forEach(::releaseReadGrant)
+            true
+        }
+    }
+
+    private fun releaseReadGrant(source: SourceRoot) {
+        try {
+            appContext.contentResolver.releasePersistableUriPermission(
+                Uri.parse(source.uri), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            // The persisted grant may already have been revoked.
         }
     }
 
@@ -105,7 +121,11 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     private suspend fun scanLocked(key: String, onProgress: (SyncProgress) -> Unit): SyncSnapshot =
         scanCoordinator.scan(key, currentSources(), configRevision, ::stillGranted, onProgress)
 
+    private fun networkAllowed() = Build.VERSION.SDK_INT < 37 ||
+        appContext.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
     private fun matchesConfiguration(scan: SyncSnapshot, key: String, connection: ServerConnection): Boolean {
+        if (!networkAllowed()) return false
         val saved = settings.loadServerSettings()
         val roots = currentSources()
         return scan.configRevision == configRevision && saved.key() == key && saved.host == connection.host && saved.port == connection.port &&
@@ -115,7 +135,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     }
 
     private fun staleScan() = RepositoryResult.Failure(
-        FailureCategory.PLAN_CHANGED, "目标、来源或读取授权已变化，请重新扫描并预览"
+        FailureCategory.PLAN_CHANGED, "目标、来源、读取或网络授权已变化，请重新扫描并预览"
     )
 
     override suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String): RepositoryResult<SyncPreviewResult> {
@@ -180,14 +200,17 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     override suspend fun testConnection(connection: ServerConnection): RepositoryResult<String> {
         val config = connection.toSmbConfig()
         return try {
-            configMutex.withLock {
-                val saved = settings.loadServerSettings()
-                val result = remote.testConnection(config)
-                if (result is SmbResult.Success &&
-                    saved.host == connection.host && saved.port == connection.port && saved.share == connection.share &&
-                    saved.remoteRoot == connection.remoteRoot && saved.username == connection.username && saved.domain == connection.domain) {
-                    executor.reconcile(config, saved.key()).map { result.value }
-                } else result.toRepositoryResult()
+            withContext(Dispatchers.IO) {
+                configMutex.withLock {
+                    if (!networkAllowed()) return@withLock RepositoryResult.Failure(
+                        FailureCategory.AUTHENTICATION_OR_PERMISSION, "请允许应用访问局域网后再测试连接"
+                    )
+                    val saved = settings.loadServerSettings()
+                    val sameTarget = saved.host == connection.host && saved.port == connection.port &&
+                        saved.share == connection.share && saved.remoteRoot == connection.remoteRoot &&
+                        saved.username == connection.username && saved.domain == connection.domain
+                    executor.testConnection(config, saved.key().takeIf { sameTarget }).toRepositoryResult()
+                }
             }
         } finally {
             config.password.fill('\u0000')
@@ -195,10 +218,8 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         }
     }
 
-    override suspend fun latestRun(): RunSummary? = withContext(Dispatchers.IO) {
-        configMutex.withLock {
-            database.latestRun(settings.loadServerSettings().key())?.let { RunSummary(status = it.first, summary = it.second) }
-        }
+    override suspend fun history(): RunHistory = withContext(Dispatchers.IO) {
+        configMutex.withLock { database.history(settings.loadServerSettings().key()) }
     }
 
 }

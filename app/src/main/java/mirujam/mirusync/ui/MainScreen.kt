@@ -39,6 +39,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import java.text.DateFormat
+import java.util.Date
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
@@ -52,7 +58,7 @@ import androidx.compose.ui.unit.dp
 fun MiruSyncScreen(
     uiState: MainUiState,
     onAction: (MainAction) -> Unit,
-    onPickSource: () -> Unit
+    onPickSource: (String?) -> Unit
 ) {
     val sources = uiState.sources
     val draft = uiState.settings
@@ -71,7 +77,8 @@ fun MiruSyncScreen(
     val previewOperations = preview?.operations
     val syncBusy = uiState.syncBusy
     val syncStatus = uiState.syncStatus
-    val lastRun = uiState.lastRun
+    val history = uiState.history
+    var showHistory by remember(history) { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -139,7 +146,7 @@ fun MiruSyncScreen(
                         }
                         Button(
                             onClick = {
-                                if (sources.isEmpty()) onPickSource()
+                                if (sources.isEmpty()) onPickSource(null)
                                 else onAction(MainAction.Scan)
                             },
                             enabled = uiState.canEdit,
@@ -156,6 +163,7 @@ fun MiruSyncScreen(
             }
             item {
                 SectionTitle("备份来源", "${sources.size} 个文件夹 · 仅授予只读访问", Icons.Filled.Folder)
+                Text("单向镜像：在 Android 设备上删除已备份文件后，下次确认同步时会移入服务器回收站。移除来源不会删除备份。", style = MaterialTheme.typography.bodySmall)
                 Card(shape = RoundedCornerShape(22.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
                     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (sources.isEmpty()) Text("添加 DCIM、Pictures、Movies 或其他文件夹。来源内容只读，不会被修改。", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -166,9 +174,10 @@ fun MiruSyncScreen(
                                 }
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(source.alias, fontWeight = FontWeight.SemiBold)
-                                    Text(source.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${source.label} → $remoteRoot/${source.alias}/", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     if (!source.hasReadPermission) {
-                                        Text("需要重新授权，请通过添加文件夹选择原目录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                        Text("需要重新授权", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                        TextButton(enabled = uiState.canEdit, onClick = { onPickSource(source.sourceId) }) { Text("重新授权原目录") }
                                     }
                                 }
                                 IconButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.RemoveSource(source.sourceId)) }) {
@@ -177,7 +186,7 @@ fun MiruSyncScreen(
                             }
                             if (index != sources.lastIndex) HorizontalDivider()
                         }
-                        OutlinedButton(enabled = uiState.canEdit, onClick = { onPickSource() }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                        OutlinedButton(enabled = uiState.canEdit, onClick = { onPickSource(null) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                             Icon(Icons.Filled.Add, contentDescription = null)
                             androidx.compose.foundation.layout.Spacer(Modifier.size(8.dp))
                             Text("添加文件夹")
@@ -237,7 +246,7 @@ fun MiruSyncScreen(
                             val knownBytes = result.knownBytes
                             val unknownSizes = result.unknownSizes
                             if (result.complete && uiState.editor == null) PasswordField(password, uiState.canEdit, onAction)
-                            Text("扫描只读取 Android 设备源文件。远端差异需要先预览，确认后才会执行。", style = MaterialTheme.typography.bodySmall)
+                            Text("扫描只读取 Android 设备源文件。连接 SMB 时可能需要局域网权限，预览并确认后才会写入。", style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedButton(enabled = uiState.canEdit && result.complete && share.isNotBlank() && host.isNotBlank(), modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
                                     onAction(MainAction.Preview)
@@ -250,17 +259,17 @@ fun MiruSyncScreen(
                                 HorizontalDivider()
                                 Text("计划操作：${operations.size} 项", fontWeight = FontWeight.SemiBold)
                                 preview.let { plan ->
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Metric("移入回收站", "${plan.quarantineCount} 个文件")
-                                        Metric("其他操作", (operations.size - plan.quarantineCount).coerceAtLeast(0).toString())
-                                        Metric("额外确认", if (plan.requiresBulkDeleteConfirmation) "需要" else "无需")
-                                    }
-                                    Text("本次移入回收站达到 ${plan.bulkDeleteThreshold} 个文件时需再次确认。", style = MaterialTheme.typography.bodySmall)
+                                    Text("新增 ${plan.additions} · 远端缺失补传 ${plan.missing} · 跳过 ${plan.skips}")
+                                    Text("预计上传 ${formatBytes(plan.knownUploadBytes)}，另有 ${plan.unknownUploadSizes} 个大小未知（执行前需核实）")
+                                    Text("冲突 ${plan.conflicts}（含更新受阻 ${plan.blockedUpdates}）· 移入回收站 ${plan.quarantineCount}")
+                                    if (plan.conflicts > 0) Text("不会覆盖已有文件，本次不移入回收站。请核对冲突，解决后重新扫描预览。", color = MaterialTheme.colorScheme.error)
+                                    if (plan.targetWillBeCreated && plan.additions + plan.missing > 0) Text("执行时创建目标目录：$remoteRoot")
+                                    Text("达到 ${plan.bulkDeleteThreshold} 个文件时需再次确认。本次${if (plan.requiresBulkDeleteConfirmation) "需要" else "无需"}二次确认。", style = MaterialTheme.typography.bodySmall)
                                 }
                                 Text("完整操作列表见下方", style = MaterialTheme.typography.bodySmall)
                             }
-                            Text("已知总大小：${formatBytes(knownBytes)} · 大小未知：$unknownSizes 个文件", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (result.errors.isNotEmpty()) result.errors.take(4).forEach { Text("• $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                            Text("扫描已知总大小：${formatBytes(knownBytes)} · 大小未知：$unknownSizes 个文件", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (result.errors.isNotEmpty()) Text("发现 ${result.errors.size} 个问题，详见下方。", color = MaterialTheme.colorScheme.error)
                             if (result.sample.isNotEmpty()) {
                                 HorizontalDivider()
                                 result.sample.forEach { file -> Text("${file.relativePath}  ·  ${file.size?.let(::formatBytes) ?: "大小未知"}", style = MaterialTheme.typography.bodySmall) }
@@ -270,15 +279,30 @@ fun MiruSyncScreen(
                     }
                 }
             }
+            scan?.errors?.let { errors ->
+                items(errors.size) { Text("• ${errors[it]}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+            history?.recent?.firstOrNull()?.let { latest ->
+                item {
+                    SectionTitle("当前目标 · 最近运行结果", icon = Icons.Filled.History)
+                    Text("上次完整成功：${history.lastSuccessFinished?.let(::displayTime) ?: "暂无完成时间"}")
+                    RunCard(latest)
+                    if (latest.status != "SUCCESS" && sources.isNotEmpty()) {
+                        TextButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.Scan) }) { Text("重新扫描后预览重试") }
+                    }
+                    if (history.recent.size > 1) TextButton(onClick = { showHistory = !showHistory }) {
+                        Text(if (showHistory) "收起历史" else "查看最近 ${history.recent.size} 次运行")
+                    }
+                }
+                if (showHistory) items(history.recent.size - 1) { RunCard(history.recent[it + 1]) }
+            }
+            if (previewOperations == null && (sources.isNotEmpty() || host.isNotBlank())) item {
+                TextButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.RemoveTask) }) { Text("移除本地任务配置") }
+            }
             previewOperations?.let { operations ->
                 items(operations.size) { index ->
                     val operation = operations[index]
                     Text("${operation.action.displayName()} · ${operation.relativePath} · ${operation.reason}", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            lastRun?.let { run ->
-                item {
-                    LastRunCard(run)
                 }
             }
             item {
@@ -296,7 +320,14 @@ fun MiruSyncScreen(
     }
 
     if (uiState.editor != null) ServerEditorDialog(uiState, onAction)
-    if (uiState.confirmation != Confirmation.NONE && preview != null) {
+    if (uiState.sourceDraft != null || uiState.removing != null) SourceDialog(uiState, onAction)
+    if (uiState.confirmation == Confirmation.REMOVE_TASK) {
+        val dismiss = { if (uiState.idle) onAction(MainAction.DismissRemoveTask) }
+        AlertDialog(onDismissRequest = dismiss, title = { Text("移除本地任务配置？") },
+            text = { Text("将移除「$taskName」的服务器配置和 ${sources.size} 个来源的读取授权，不连接服务器，不改动两端文件。历史记录保留，重新添加来源不会接管旧备份。") },
+            confirmButton = { Button(enabled = uiState.idle, onClick = { onAction(MainAction.ConfirmRemoveTask) }) { Text("移除配置") } },
+            dismissButton = { TextButton(enabled = uiState.idle, onClick = dismiss) { Text("取消") } })
+    } else if (uiState.confirmation != Confirmation.NONE && preview != null) {
         ExecutionConfirmationDialog(preview, uiState.confirmation, remoteRoot, onAction)
     }
     message?.let { text -> AlertDialog(onDismissRequest = { onAction(MainAction.ClearMessage) }, title = { Text("提示") }, text = { Text(text) }, confirmButton = { TextButton(onClick = { onAction(MainAction.ClearMessage) }) { Text("确定") } }) }
@@ -321,6 +352,37 @@ fun MiruSyncScreen(
         Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+}
+
+@Composable
+private fun SourceDialog(state: MainUiState, onAction: (MainAction) -> Unit) {
+    val draft = state.sourceDraft
+    val dismiss = { if (state.idle) onAction(MainAction.DismissSource) }
+    val title = when {
+        draft == null -> "移除来源？"
+        draft.reauthorizeId != null -> "重新授权原目录"
+        else -> "确认来源映射"
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(title) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (draft == null) {
+                    Text("只移除「${state.removing?.alias}」的配置和读取授权，保留本地与远端文件。重新添加将作为新来源，不接管旧文件。")
+                } else {
+                    Text("只读来源：${draft.label}")
+                    OutlinedTextField(value = draft.alias, onValueChange = { onAction(MainAction.EditAlias(it)) },
+                        enabled = state.idle && draft.reauthorizeId == null, singleLine = true, label = { Text("目录别名") })
+                    Text("映射到：${state.settings.remoteRoot}/${draft.alias}/")
+                    if (draft.reauthorizeId != null) Text("确认这是原来的目录。重新授权将沿用原来源的备份记录。")
+                    Text("本地删除将在下次预览并确认后移入服务器回收站。保存后需重新扫描。")
+                }
+            }
+        },
+        confirmButton = { Button(enabled = state.idle, onClick = { onAction(MainAction.ConfirmSource) }) { Text(if (draft == null) "移除" else "确认") } },
+        dismissButton = { TextButton(enabled = state.idle, onClick = dismiss) { Text("取消") } }
+    )
 }
 
 @Composable
@@ -356,11 +418,16 @@ private fun ServerEditorDialog(uiState: MainUiState, onAction: (MainAction) -> U
                     OutlinedTextField(enabled = enabled, value = draft.port, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(port = it.filter(Char::isDigit).take(5)))) }, label = { Text("端口") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
                     OutlinedTextField(enabled = enabled, value = draft.share, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(share = it))) }, label = { Text("共享名") }, modifier = Modifier.weight(1f), singleLine = true)
                 }
-                OutlinedTextField(enabled = enabled, value = draft.remoteRoot, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(remoteRoot = it.trim('/').replace('\\', '/')))) }, label = { Text("任务专属目标目录") }, singleLine = true)
+                OutlinedTextField(enabled = enabled, value = draft.remoteRoot, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(remoteRoot = it.replace('\\', '/')))) }, label = { Text("任务专属目标目录") }, singleLine = true)
                 OutlinedTextField(enabled = enabled, value = draft.username, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(username = it))) }, label = { Text("账号") }, singleLine = true)
                 OutlinedTextField(enabled = enabled, value = draft.domain, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(domain = it))) }, label = { Text("域（可选）") }, singleLine = true)
                 PasswordField(uiState.password, enabled, onAction)
-                Text("连接测试仅认证并读取目标目录，不会写入远端。密码只用于本次连接。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (draft.host != uiState.settings.host || draft.port != uiState.settings.port || draft.share != uiState.settings.share || draft.remoteRoot != uiState.settings.remoteRoot) {
+                    val old = uiState.settings
+                    if (old.host.isNotBlank()) Text("原目标：${old.host}:${old.port} · ${old.share}/${old.remoteRoot}")
+                    Text("新目标：${draft.host}:${draft.port} · ${draft.share}/${draft.remoteRoot}。保存后需重新扫描和预览。")
+                }
+                Text("连接 SMB 可能需要局域网权限。测试仅认证、读取目录并核对未完成操作，不写远端。密码只用于本次连接。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 uiState.connectionStatus?.let { Text(it.message, style = MaterialTheme.typography.bodySmall, color = if (it.succeeded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
             }
         },
@@ -389,8 +456,11 @@ private fun ExecutionConfirmationDialog(
             preview.requiresBulkDeleteConfirmation ->
                 "计划将 ${preview.quarantineCount} 个文件移入回收站，已达到本次确认阈值（${preview.bulkDeleteThreshold} 个文件）。" +
                     if (confirmBulkDeletes) "确认执行此计划？" else "继续后还需再次确认。"
-            preview.targetWillBeCreated -> "任务目标目录当前不存在。执行时会在此 SMB 共享内创建目录：$remoteRoot，并按预览计划上传。"
-            else -> "将按预览计划上传文件。计划中的本地删除项会移动到服务器任务回收站；远端其他文件不会删除。"
+            else -> buildString {
+                if (preview.targetWillBeCreated && preview.additions + preview.missing > 0) append("将创建目标目录：$remoteRoot。\n")
+                append("上传 ${preview.additions + preview.missing} 个文件，跳过 ${preview.skips} 个，移入服务器回收站 ${preview.quarantineCount} 个。")
+                if (preview.conflicts > 0) append("\n冲突 ${preview.conflicts} 项将保留原件，不能全部完成。")
+            }
         }) },
         confirmButton = { Button(onClick = {
             onAction(MainAction.ConfirmExecution)
@@ -399,9 +469,10 @@ private fun ExecutionConfirmationDialog(
     )
 }
 
+private fun displayTime(millis: Long) = DateFormat.getDateTimeInstance().format(Date(millis))
+
 @Composable
-private fun LastRunCard(run: RunSummary) {
-    SectionTitle("最近运行结果", icon = Icons.Filled.History)
+private fun RunCard(run: RunSummary) {
     Card(shape = RoundedCornerShape(20.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
         Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Surface(shape = RoundedCornerShape(14.dp), color = if (run.status == "SUCCESS") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer) {
@@ -409,6 +480,8 @@ private fun LastRunCard(run: RunSummary) {
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(runStatusName(run.status), fontWeight = FontWeight.SemiBold)
+                Text("开始于 ${displayTime(run.started)}", style = MaterialTheme.typography.bodySmall)
+                run.problemPath?.let { Text("首个异常或中止位置：$it", color = MaterialTheme.colorScheme.error) }
                 Text(run.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -416,7 +489,9 @@ private fun LastRunCard(run: RunSummary) {
 }
 
 private fun PlannedAction.displayName() = when (this) {
-    PlannedAction.UPLOAD -> "上传"
+    PlannedAction.UPLOAD -> "新增上传"
+    PlannedAction.RESTORE_MISSING -> "远端缺失补传"
+    PlannedAction.UPDATE_BLOCKED -> "更新受阻（冲突）"
     PlannedAction.SKIP -> "跳过"
     PlannedAction.QUARANTINE -> "移入回收站"
     PlannedAction.CONFLICT -> "冲突（保留远端原文件）"

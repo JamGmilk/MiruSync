@@ -8,6 +8,7 @@ import android.provider.DocumentsContract.Document
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import mirujam.mirusync.domain.model.SyncFile
 
 internal data class SourceDocument(
     val path: String, val id: String, val uri: String, val directory: Boolean,
@@ -56,6 +57,7 @@ internal class SourceScanner(private val resolver: ContentResolver) {
                     val idCol = it.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
                     val nameCol = it.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
                     val mimeCol = it.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+                    val flagsCol = it.getColumnIndexOrThrow(Document.COLUMN_FLAGS)
                     val sizeCol = it.getColumnIndex(Document.COLUMN_SIZE)
                     val modifiedCol = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
                     it.checkCompleteness(it.count)
@@ -71,11 +73,12 @@ internal class SourceScanner(private val resolver: ContentResolver) {
                             id.isNullOrBlank() || mime.isNullOrBlank() || !names.add(name)) {
                             throw Incomplete("存在无效或重复条目")
                         }
+                        it.requireSupported(flagsCol)
                         val directory = mime == Document.MIME_TYPE_DIR
                         val child = if (path.isEmpty()) name else "$path/$name"
                         if (directory) pending.add(id to child) else files++
                         batch += SourceDocument(child, id, DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(),
-                            directory, if (directory) null else it.longOrNull(sizeCol),
+                            directory, if (directory) null else it.sizeOrNull(sizeCol),
                             if (directory) null else it.longOrNull(modifiedCol))
                         if (batch.size == 256) {
                             flush()
@@ -103,13 +106,46 @@ internal class SourceScanner(private val resolver: ContentResolver) {
     }
 
     private fun isDirectory(uri: Uri, id: String): Boolean = resolver.query(
-        uri, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE), null, null, null
+        uri, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS), null, null, null
     )?.use { cursor ->
         cursor.checkCompleteness(cursor.count)
-        cursor.count == 1 && cursor.moveToFirst() &&
-            cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)) == id &&
+        if (cursor.count != 1 || !cursor.moveToFirst()) return false
+        cursor.requireSupported(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS))
+        cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)) == id &&
             cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)) == Document.MIME_TYPE_DIR
     } ?: false
+
+    /** Recheck the actual document, not just two possibly absent metadata columns. */
+    fun verifiedSize(uri: Uri, expected: SyncFile): Long? = try {
+        resolver.query(uri, PROJECTION, null, null, null)?.use { cursor ->
+            cursor.checkCompleteness(cursor.count)
+            if (cursor.count != 1 || !cursor.moveToFirst()) return null
+            cursor.requireSupported(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS))
+            val mime = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE))
+            val size = cursor.sizeOrNull(cursor.getColumnIndex(Document.COLUMN_SIZE))
+            val matches = !mime.isNullOrBlank() && mime != Document.MIME_TYPE_DIR &&
+                cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)) == expected.documentId &&
+                cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)) == expected.relativePath.substringAfterLast('/') &&
+                cursor.longOrNull(cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED)) == expected.modifiedMillis &&
+                (expected.size == null || expected.size == size)
+            size.takeIf { matches }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun Cursor.requireSupported(index: Int) {
+        if (isNull(index)) throw Incomplete("无法验证条目状态")
+        val flags = getInt(index)
+        if (flags and Document.FLAG_PARTIAL != 0) throw Incomplete("存在尚未下载完整的条目")
+        if (flags and Document.FLAG_VIRTUAL_DOCUMENT != 0) throw Incomplete("不支持直接读取虚拟文档")
+    }
+
+    private fun Cursor.sizeOrNull(index: Int) = longOrNull(index)?.also {
+        if (it < 0) throw Incomplete("提供程序返回无效文件大小")
+    }
 
     @Suppress("DEPRECATION") // Inspect raw extra types so malformed provider flags fail closed.
     private fun Cursor.checkCompleteness(rows: Int) {
@@ -133,6 +169,6 @@ internal class SourceScanner(private val resolver: ContentResolver) {
 
     private companion object {
         val PROJECTION = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
     }
 }

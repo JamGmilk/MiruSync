@@ -1,7 +1,7 @@
 package mirujam.mirusync.domain
 
 import mirujam.mirusync.domain.model.RepositoryResult
-import mirujam.mirusync.domain.model.RunSummary
+import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
@@ -14,12 +14,13 @@ import mirujam.mirusync.domain.model.SyncSnapshot
 interface SyncRepository {
     suspend fun loadServerSettings(): ServerSettings
     suspend fun saveServerSettings(settings: ServerSettings)
+    suspend fun removeTask(expected: ServerSettings, sources: List<SourceRoot>): Boolean
     suspend fun sources(): List<SourceRoot>
-    suspend fun addSource(uri: String): RepositoryResult<List<SourceRoot>>
+    suspend fun addSource(uri: String, alias: String, reauthorizeId: String?): RepositoryResult<List<SourceRoot>>
     suspend fun removeSource(sourceId: String): List<SourceRoot>
     suspend fun scan(onProgress: (SyncProgress) -> Unit): SyncSnapshot
     suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String): RepositoryResult<SyncPreviewResult>
     suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: SyncPreviewResult, approveBulkDeletes: Boolean, onProgress: (SyncProgress) -> Unit): RepositoryResult<SyncExecutionResult>
     suspend fun testConnection(connection: ServerConnection): RepositoryResult<String>
-    suspend fun latestRun(): RunSummary?
+    suspend fun history(): RunHistory
 }

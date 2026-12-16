@@ -8,6 +8,9 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import mirujam.mirusync.domain.SyncPlanner
+import mirujam.mirusync.domain.isReservedRoot
+import mirujam.mirusync.domain.pathKey
 import mirujam.mirusync.domain.model.FailureCategory
 import mirujam.mirusync.domain.model.RepositoryResult
 import mirujam.mirusync.domain.model.SourceRoot
@@ -17,8 +20,8 @@ internal class SourceSelection(
     private val resolver: ContentResolver,
     private val settings: LocalSettingsDataSource
 ) {
-    suspend fun addSource(uriString: String, current: List<SourceRoot>): RepositoryResult<List<SourceRoot>> = try {
-        addTree(Uri.parse(uriString), current)
+    suspend fun addSource(uriString: String, alias: String, reauthorizeId: String?, current: List<SourceRoot>): RepositoryResult<List<SourceRoot>> = try {
+        addTree(Uri.parse(uriString), alias, reauthorizeId, current)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: SecurityException) {
@@ -27,10 +30,17 @@ internal class SourceSelection(
         invalid("无法校验或保存来源目录，请重新选择")
     }
 
-    private suspend fun addTree(uri: Uri, current: List<SourceRoot>): RepositoryResult<List<SourceRoot>> {
+    private suspend fun addTree(uri: Uri, alias: String, reauthorizeId: String?, current: List<SourceRoot>): RepositoryResult<List<SourceRoot>> {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority.isNullOrBlank() || !DocumentsContract.isTreeUri(uri)) {
+            return invalid("请通过系统选择器选择目录")
+        }
         val uriString = uri.toString()
-        val existing = current.find { it.uri == uriString }
-        if (existing?.hasReadPermission == true) return invalid("这个文件夹已经添加")
+        val existing = current.singleOrNull { it.uri == uriString }
+        if (reauthorizeId != null) {
+            if (existing == null || existing.sourceId != reauthorizeId || existing.alias != alias || existing.hasReadPermission) {
+                return invalid("所选目录与原来源不一致或授权状态已变化，请重新扫描")
+            }
+        } else if (existing != null) return invalid("这个文件夹已经添加，请检查授权状态")
 
         val selected = treeDocument(uri)
         val selectedId = DocumentsContract.getTreeDocumentId(uri)
@@ -49,9 +59,11 @@ internal class SourceSelection(
 
         val updated = if (existing == null) {
             val label = uri.lastPathSegment?.substringAfterLast(':')?.ifBlank { "所选文件夹" } ?: "所选文件夹"
-            val alias = label.replace(Regex("[^\\p{L}\\p{N}_-]"), "_").ifBlank { "来源${current.size + 1}" }
-            if (current.any { it.alias.equals(alias, ignoreCase = true) }) {
-                return invalid("目录别名重复，请先移除同名目录")
+            if ('/' in alias || alias != alias.trim() || SyncPlanner.normalize(alias) == null || isReservedRoot(alias)) {
+                return invalid("别名必须是一个有效的非保留目录名，不能包含路径分隔符")
+            }
+            if (current.any { it.alias.equals(alias, ignoreCase = true) || pathKey(it.alias) == pathKey(alias) }) {
+                return invalid("目录别名重复，请改用其他别名")
             }
             current + SourceRoot(
                 uri = uriString,

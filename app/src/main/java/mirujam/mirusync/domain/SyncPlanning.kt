@@ -14,14 +14,15 @@ object SyncPlanning {
     ): SyncPreviewResult? {
         val roots = scan.sources.associateBy { it.sourceId }
         require(roots.isNotEmpty() && roots.size == scan.sources.size)
-        require(roots.values.map { it.alias.lowercase() }.distinct().size == roots.size)
-        require(roots.values.all { it.sourceId.isNotBlank() && it.alias.isNotBlank() && '/' !in it.alias && '\\' !in it.alias })
+        require(roots.values.map { pathKey(it.alias) }.distinct().size == roots.size)
+        require(roots.values.all { it.sourceId.isNotBlank() && '/' !in it.alias && SyncPlanner.normalize(it.alias) != null && !isReservedRoot(it.alias) })
         fun matchesSource(id: String, path: String) = '/' in path && roots[id]?.alias == path.substringBefore('/')
         val records = taskRecords.filter { matchesSource(it.sourceId, it.relativePath) }
         if (!rootExists && records.isNotEmpty()) return null
         for (file in scan.files) {
             require(matchesSource(file.sourceId, file.relativePath))
         }
+        for (directory in scan.directories) require(matchesSource(directory.sourceId, directory.relativePath))
         val plan = SyncPlanner.plan(scan.files, scan.complete && scan.errors.isEmpty(), records, remoteFiles,
             sourceAvailable = roots.values.all { it.hasReadPermission }, localDirectories = scan.directories.map { it.relativePath })
         return SyncPreviewResult(

@@ -6,9 +6,11 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import mirujam.mirusync.domain.SyncedRecord
+import mirujam.mirusync.domain.model.RunHistory
+import mirujam.mirusync.domain.model.RunSummary
 
 /** Small durable index for task-owned files; source files are never stored or modified here. */
-class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db", null, 6) {
+class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db", null, 7) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
     }
@@ -16,7 +18,7 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
     override fun onCreate(db: SQLiteDatabase) {
         createSyncedFiles(db)
         ScanStore.createTables(db)
-        db.execSQL("CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, started INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, task_key TEXT)")
+        db.execSQL("CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, started INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, task_key TEXT, finished INTEGER, problem_path TEXT)")
         OperationJournal.createTables(db)
     }
 
@@ -32,6 +34,10 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
             // Unscoped legacy runs remain on disk but cannot appear as this target's history.
             db.execSQL("ALTER TABLE runs ADD COLUMN task_key TEXT")
             OperationJournal.createTables(db)
+        }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE runs ADD COLUMN finished INTEGER")
+            db.execSQL("ALTER TABLE runs ADD COLUMN problem_path TEXT")
         }
     }
 
@@ -116,12 +122,28 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
         })
     }
 
-    internal fun finishRun(id: String, status: String, summary: String) {
-        val values = ContentValues().apply { put("status", status); put("summary", summary) }
+    internal fun finishRun(id: String, status: String, summary: String, problemPath: String?) {
+        val values = ContentValues().apply {
+            put("status", status)
+            put("summary", summary)
+            put("finished", System.currentTimeMillis())
+            put("problem_path", problemPath)
+        }
         check(writableDatabase.update("runs", values, "id=? AND status='RUNNING'", arrayOf(id)) == 1)
     }
 
-    fun latestRun(taskKey: String): Pair<String, String>? = writableDatabase.rawQuery(
-        "SELECT status,summary FROM runs WHERE task_key=? ORDER BY rowid DESC LIMIT 1", arrayOf(taskKey)
-    ).use { if (it.moveToFirst()) it.getString(0) to it.getString(1) else null }
+    fun history(taskKey: String): RunHistory {
+        val db = writableDatabase
+        val recent = db.rawQuery(
+            "SELECT status,summary,started,problem_path FROM runs WHERE task_key=? ORDER BY rowid DESC LIMIT 20", arrayOf(taskKey)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(RunSummary(cursor.getString(0), cursor.getString(1), cursor.getLong(2), cursor.getString(3)))
+            }
+        }
+        val success = db.rawQuery(
+            "SELECT finished FROM runs WHERE task_key=? AND status='SUCCESS' ORDER BY rowid DESC LIMIT 1", arrayOf(taskKey)
+        ).use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
+        return RunHistory(recent, success)
+    }
 }

@@ -31,7 +31,8 @@ data class SourceRoot(
     val hasReadPermission: Boolean
 )
 
-data class RunSummary(val status: String, val summary: String)
+data class RunSummary(val status: String, val summary: String, val started: Long, val problemPath: String?)
+data class RunHistory(val recent: List<RunSummary>, val lastSuccessFinished: Long?)
 
 data class ServerSettings(
     val taskName: String = "Android 设备照片备份",

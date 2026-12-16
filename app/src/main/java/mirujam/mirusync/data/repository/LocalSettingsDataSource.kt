@@ -2,40 +2,53 @@ package mirujam.mirusync.data.repository
 
 import android.content.SharedPreferences
 import android.net.Uri
-import androidx.core.content.edit
 import java.util.UUID
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
 
 /** Owns the SharedPreferences schema for non-secret task and source settings. */
 internal class LocalSettingsDataSource(private val preferences: SharedPreferences) {
-    // Source operations are serialized by the repository. A failed commit can leave
-    // SharedPreferences' in-memory state ahead of disk, so don't trust it again in this instance.
-    private var sourceCommitFailed = false
-    fun loadServerSettings() = ServerSettings(
-        taskName = preferences.getString("task_name", "Android 设备照片备份") ?: "Android 设备照片备份",
-        host = preferences.getString("host", "") ?: "",
-        port = preferences.getString("port", "445") ?: "445",
-        share = preferences.getString("share", "") ?: "",
-        remoteRoot = preferences.getString("remote_root", "AndroidDevice") ?: "AndroidDevice",
-        username = preferences.getString("username", "") ?: "",
-        domain = preferences.getString("domain", "") ?: ""
-    )
+    // A failed commit can leave in-memory preferences ahead of disk. Block all settings use until restart.
+    private var commitFailed = false
+
+    fun loadServerSettings(): ServerSettings {
+        checkStorage()
+        return ServerSettings(
+            taskName = preferences.getString("task_name", "Android 设备照片备份") ?: "Android 设备照片备份",
+            host = preferences.getString("host", "") ?: "",
+            port = preferences.getString("port", "445") ?: "445",
+            share = preferences.getString("share", "") ?: "",
+            remoteRoot = preferences.getString("remote_root", "AndroidDevice") ?: "AndroidDevice",
+            username = preferences.getString("username", "") ?: "",
+            domain = preferences.getString("domain", "") ?: ""
+        )
+    }
 
     fun saveServerSettings(settings: ServerSettings) {
-        preferences.edit {
-            putString("task_name", settings.taskName)
+        checkStorage()
+        persist(
+            preferences.edit()
+                .putString("task_name", settings.taskName)
                 .putString("host", settings.host)
                 .putString("port", settings.port.ifBlank { "445" })
                 .putString("share", settings.share)
                 .putString("remote_root", settings.remoteRoot)
                 .putString("username", settings.username)
                 .putString("domain", settings.domain)
+        )
+    }
+
+    fun removeTask() {
+        checkStorage()
+        val editor = preferences.edit()
+        for (key in preferences.all.keys) {
+            if (key in TASK_KEYS || SOURCE_METADATA_PREFIXES.any { key.startsWith(it) }) editor.remove(key)
         }
+        persist(editor)
     }
 
     fun loadSources(grantedUris: Set<Uri>): List<SourceRoot> {
-        checkSourceStorage()
+        checkStorage()
         var needsMigration = false
         val sources = preferences.getStringSet("source_uris", emptySet()).orEmpty().map { encoded ->
             val sourceId = preferences.getString("source_id_$encoded", null) ?: UUID.randomUUID().toString().also {
@@ -54,7 +67,7 @@ internal class LocalSettingsDataSource(private val preferences: SharedPreference
     }
 
     fun saveSources(sources: List<SourceRoot>) {
-        checkSourceStorage()
+        checkStorage()
         validateSources(sources)
         val uris = sources.map { it.uri }.toSet()
         val editor = preferences.edit().putStringSet("source_uris", uris)
@@ -67,14 +80,17 @@ internal class LocalSettingsDataSource(private val preferences: SharedPreference
                 .putString("label_${source.uri}", source.label)
                 .putString("source_id_${source.uri}", source.sourceId)
         }
-        // Do not clear the failure flag unless the disk write is confirmed.
-        sourceCommitFailed = true
-        check(editor.commit()) { "无法保存来源设置" }
-        sourceCommitFailed = false
+        persist(editor)
     }
 
-    private fun checkSourceStorage() {
-        check(!sourceCommitFailed) { "上次未能保存来源设置，请重启应用后重试" }
+    private fun persist(editor: SharedPreferences.Editor) {
+        commitFailed = true
+        check(editor.commit()) { "无法保存设置" }
+        commitFailed = false
+    }
+
+    private fun checkStorage() {
+        check(!commitFailed) { "上次未能保存设置，请重启应用后重试" }
     }
 
     private fun validateSources(sources: List<SourceRoot>) {
@@ -89,6 +105,7 @@ internal class LocalSettingsDataSource(private val preferences: SharedPreference
     }
 
     private companion object {
+        val TASK_KEYS = setOf("task_name", "host", "port", "share", "remote_root", "username", "domain", "source_uris")
         val SOURCE_METADATA_PREFIXES = listOf("alias_", "label_", "source_id_")
     }
 }

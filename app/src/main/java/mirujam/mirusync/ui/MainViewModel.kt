@@ -23,11 +23,13 @@ import mirujam.mirusync.domain.model.SyncProgress
 import mirujam.mirusync.domain.model.SyncSnapshot
 import mirujam.mirusync.domain.model.SyncPreviewResult
 import mirujam.mirusync.domain.taskKey
+import mirujam.mirusync.domain.validTarget
 
 class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     private val mutable = MutableStateFlow(MainUiState())
     val state = mutable.asStateFlow()
     private var work: Job? = null
+    private var picker: MainAction.PickSource? = null
     private data class PreparedPreview(val snapshot: SyncSnapshot, val plan: SyncPreviewResult)
 
     private var scannedSnapshot: SyncSnapshot? = null
@@ -42,13 +44,36 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             current.operation == Operation.LOAD_FAILED -> if (action == MainAction.RetryLoad) load()
             !current.idle -> if (action == MainAction.CancelOperation &&
                 (current.syncBusy || current.operation == Operation.SCANNING)) work?.cancel()
+            action == MainAction.NetworkPermissionRequired -> {
+                if (preparedPreview != null || current.confirmation != Confirmation.NONE) clearPreparedSync()
+                mutable.update { it.copy(confirmation = Confirmation.NONE, password = "", connectionStatus = null, syncStatus = null) }
+            }
+            action is MainAction.NetworkPermissionResult -> {
+                val text = if (action.granted) "已授权局域网访问。请重新输入密码并手动测试或预览，不会自动同步。"
+                    else "未获得局域网访问权限，未连接服务器。可在系统应用权限设置中允许访问附近设备后重试。"
+                mutable.update { it.copy(message = text) }
+            }
             current.confirmation != Confirmation.NONE -> handleConfirmation(action, current)
             current.editor != null -> handleEditor(action, current.editor, current.password)
+            current.sourceDraft != null || current.removing != null -> handleSourceDialog(action, current)
             else -> handleHome(action, current)
         }
     }
 
     private fun handleConfirmation(action: MainAction, current: MainUiState) {
+        if (current.confirmation == Confirmation.REMOVE_TASK) {
+            when (action) {
+                MainAction.DismissRemoveTask -> mutable.update { it.copy(confirmation = Confirmation.NONE) }
+                MainAction.ConfirmRemoveTask -> run(Operation.SAVING, "移除任务配置失败，请检查存储并重启应用") {
+                    clearPreparedSync()
+                    if (repository.removeTask(current.settings, current.sources)) {
+                        mutable.update { MainUiState(operation = Operation.SAVING, message = "已移除本地任务配置，源文件、远端文件和历史记录均已保留") }
+                    } else mutable.update { it.copy(message = "目标、来源或授权已变化，未移除任务，请重新加载") }
+                }
+                else -> Unit
+            }
+            return
+        }
         when (action) {
             MainAction.DismissExecutionConfirmation -> {
                 clearPreparedSync()
@@ -64,7 +89,11 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             is MainAction.UpdateDraft -> mutable.update { it.copy(editor = action.draft, connectionStatus = null) }
             is MainAction.UpdatePassword -> mutable.update { it.copy(password = action.password, connectionStatus = null) }
             MainAction.DismissServerDialog -> mutable.update { it.copy(editor = null, password = "", connectionStatus = null) }
-            MainAction.SaveDraft -> save(draft)
+            MainAction.SaveDraft -> {
+                val target = draft.copy(host = draft.host.trim(), port = draft.port.ifBlank { "445" }, share = draft.share.trim())
+                if (validTarget(target.host, target.port.toIntOrNull() ?: 0, target.share, target.remoteRoot)) save(target)
+                else mutable.update { it.copy(message = "请填写有效主机、端口和共享名，并指定非保留的相对目标目录") }
+            }
             MainAction.TestConnection -> if (hasPassword(password)) test(draft, password)
             else -> Unit
         }
@@ -72,11 +101,13 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
 
     private fun handleHome(action: MainAction, current: MainUiState) {
         when (action) {
+            MainAction.RemoveTask -> mutable.update { it.copy(confirmation = Confirmation.REMOVE_TASK, password = "") }
             MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
             is MainAction.UpdatePassword -> if (current.scan?.complete == true) mutable.update { it.copy(password = action.password) }
-            is MainAction.SourcePicked -> add(action.uri)
-            is MainAction.RemoveSource -> if (current.sources.any { it.sourceId == action.sourceId }) {
-                run(Operation.SAVING, "移除来源失败，请重试") { replaceSources(repository.removeSource(action.sourceId)) }
+            is MainAction.PickSource -> picker = action
+            is MainAction.SourcePicked -> picked(action, current)
+            is MainAction.RemoveSource -> mutable.update { state ->
+                state.copy(removing = state.sources.singleOrNull { it.sourceId == action.sourceId })
             }
             MainAction.Scan -> if (current.sources.isNotEmpty()) scan()
             MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current.password)) preview(current)
@@ -116,30 +147,60 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     private fun load() = run(Operation.LOADING, "无法加载已保存的设置，请重试") {
         val settings = repository.loadServerSettings()
         val sources = repository.sources()
-        val lastRun = repository.latestRun()
-        mutable.update { it.copy(settings = settings, sources = sources, lastRun = lastRun) }
+        val history = repository.history()
+        mutable.update { it.copy(settings = settings, sources = sources, history = history) }
     }
 
-    private fun save(draft: ServerSettings) = run(Operation.SAVING, "保存服务器设置失败，请重试") {
-        val settings = draft.copy(port = draft.port.ifBlank { "445" })
-        repository.saveServerSettings(settings)
+    private fun save(settings: ServerSettings) = run(Operation.SAVING, "保存服务器设置失败，请检查存储并重启应用") {
         clearPreparedSync()
+        repository.saveServerSettings(settings)
         mutable.update {
-            it.copy(settings = settings, editor = null, syncStatus = null, connectionStatus = null, lastRun = null)
+            it.copy(settings = settings, editor = null, syncStatus = null, connectionStatus = null, history = null)
         }
         refreshRun()
     }
 
-    private fun add(uri: String) = run(Operation.SAVING, "保存来源目录失败，请重新添加") {
-        when (val result = repository.addSource(uri)) {
-            is RepositoryResult.Success -> replaceSources(result.value)
-            is RepositoryResult.Failure -> mutable.update { it.copy(message = result.message) }
+    private fun picked(action: MainAction.SourcePicked, current: MainUiState) {
+        val request = picker ?: return // Never reinterpret a reauthorization after process loss as an add.
+        picker = null
+        val uri = action.uri ?: return
+        val existing = current.sources.singleOrNull { it.uri == uri }
+        if (request.reauthorizeId != null && existing?.sourceId != request.reauthorizeId) {
+            mutable.update { it.copy(message = "请选择原来源目录。未修改来源或授权。") }
+            return
+        }
+        if (existing?.hasReadPermission == true) {
+            mutable.update { it.copy(message = "这个文件夹已经添加") }
+            return
+        }
+        val alias = existing?.alias ?: action.label.replace(Regex("[^\\p{L}\\p{N}_-]"), "_").ifBlank { "来源${current.sources.size + 1}" }
+        val draft = SourceDraft(uri, action.label.ifBlank { "所选文件夹" }, alias, existing?.sourceId)
+        mutable.update { it.copy(sourceDraft = draft, password = "") }
+    }
+
+    private fun handleSourceDialog(action: MainAction, current: MainUiState) {
+        val draft = current.sourceDraft
+        when (action) {
+            MainAction.DismissSource -> mutable.update { it.copy(sourceDraft = null, removing = null) }
+            is MainAction.EditAlias -> if (draft != null && draft.reauthorizeId == null) {
+                mutable.update { it.copy(sourceDraft = draft.copy(alias = action.alias)) }
+            }
+            MainAction.ConfirmSource -> run(Operation.SAVING, "更新来源失败，请检查授权和存储后重试") {
+                clearPreparedSync()
+                if (draft == null) {
+                    replaceSources(repository.removeSource(checkNotNull(current.removing).sourceId))
+                } else when (val result = repository.addSource(draft.uri, draft.alias, draft.reauthorizeId)) {
+                    is RepositoryResult.Success -> replaceSources(result.value)
+                    is RepositoryResult.Failure -> mutable.update { it.copy(message = result.message) }
+                }
+            }
+            else -> Unit
         }
     }
 
     private fun replaceSources(sources: List<SourceRoot>) {
         clearPreparedSync()
-        mutable.update { it.copy(sources = sources, syncStatus = null) }
+        mutable.update { it.copy(sources = sources, syncStatus = null, sourceDraft = null, removing = null) }
     }
 
     private fun scan() = run(Operation.SCANNING, "扫描未完成；请检查文件夹授权后重试") {
@@ -232,7 +293,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                 when (result) {
                     is RepositoryResult.Success -> with(result.value) {
                         val title = if (failed == 0) "同步成功" else "部分完成"
-                        val text = "$title：上传 $uploaded，跳过 $skipped，回收站 $quarantined，失败 $failed，发送 $bytesSent 字节"
+                        val text = "$title：上传 $uploaded，跳过 $skipped，回收站 $quarantined，失败 $failed，已确认写入 $bytesSent 字节"
                         mutable.update { it.copy(syncStatus = text) }
                     }
                     is RepositoryResult.Failure -> mutable.update { it.copy(message = result.message, syncStatus = null) }
@@ -243,16 +304,23 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
     }
 
     private suspend fun refreshRun() {
-        val latest = try { repository.latestRun() } catch (e: CancellationException) {
+        val latest = try { repository.history() } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) { null }
-        mutable.update { it.copy(lastRun = latest) }
+        mutable.update { it.copy(history = latest) }
     }
 
 }
 
 private fun SyncPreviewResult.toUiState() = SyncPreviewUiState(
     operations = operations.map { PlannedOperationUiModel(it.action, it.relativePath, it.reason) },
+    additions = plan.additions,
+    missing = plan.missing,
+    blockedUpdates = plan.blockedUpdates,
+    conflicts = plan.conflicts,
+    skips = plan.skips,
+    knownUploadBytes = plan.knownUploadBytes,
+    unknownUploadSizes = plan.unknownUploadSizes,
     quarantineCount = quarantineCount,
     bulkDeleteThreshold = bulkDeleteThreshold,
     requiresBulkDeleteConfirmation = requiresBulkDeleteConfirmation,
@@ -268,5 +336,6 @@ private fun SyncProgress.displayText() = when (this) {
     is SyncProgress.Scanning -> "$sourceAlias：已发现 $files 个文件，遍历 $directories 个目录"
     SyncProgress.ListingRemote -> "正在读取远端清单"
     is SyncProgress.Uploading -> "正在处理上传 $current/$total"
+    is SyncProgress.Verifying -> "正在回读校验临时文件 $current/$total"
     is SyncProgress.Quarantining -> "正在处理移入回收站 $current/$total"
 }

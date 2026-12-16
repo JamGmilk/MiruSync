@@ -1,5 +1,8 @@
 package mirujam.mirusync
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,12 +35,28 @@ private fun MiruSyncApp() {
     val viewModel: MainViewModel = viewModel(factory = factory)
     val uiState by viewModel.state.collectAsStateWithLifecycle()
     val treePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) viewModel.dispatch(MainAction.SourcePicked(uri.toString()))
+        val label = uri?.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':').orEmpty()
+        viewModel.dispatch(MainAction.SourcePicked(uri?.toString(), label))
+    }
+
+    val localNetwork = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        viewModel.dispatch(MainAction.NetworkPermissionResult(granted))
     }
 
     MiruSyncScreen(
         uiState = uiState,
-        onAction = viewModel::dispatch,
-        onPickSource = { treePicker.launch(null) }
+        onAction = { action ->
+            val needsNetwork = action == MainAction.TestConnection || action == MainAction.Preview ||
+                action == MainAction.Execute || action == MainAction.ConfirmExecution
+            if (needsNetwork && Build.VERSION.SDK_INT >= 37 &&
+                context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
+                viewModel.dispatch(MainAction.NetworkPermissionRequired)
+                localNetwork.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            } else viewModel.dispatch(action)
+        },
+        onPickSource = { sourceId ->
+            viewModel.dispatch(MainAction.PickSource(sourceId))
+            treePicker.launch(null)
+        }
     )
 }

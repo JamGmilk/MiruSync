@@ -28,5 +28,6 @@ sealed interface SyncProgress {
     data class Scanning(val sourceAlias: String, val files: Int, val directories: Int) : SyncProgress
     data object ListingRemote : SyncProgress
     data class Uploading(val current: Int, val total: Int) : SyncProgress
+    data class Verifying(val current: Int, val total: Int) : SyncProgress
     data class Quarantining(val current: Int, val total: Int) : SyncProgress
 }
