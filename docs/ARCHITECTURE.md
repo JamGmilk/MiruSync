@@ -5,7 +5,9 @@
 - Android Gradle 工程位于仓库根目录，单模块 `:app`。
 - UI 采用 MVVM + 单向数据流：`MainActivity` 负责 Compose 渲染和平台 Activity Result（SAF 目录选择）；`MainViewModel` 暴露不可变 `StateFlow<MainUiState>` 并通过 `MainAction` 处理用户事件；`AndroidSyncRepository` 封装 SAF、SQLite、SMB 和同步编排。
 - ViewModel 使用 `viewModelScope` 执行可取消工作，Compose 使用 `collectAsStateWithLifecycle()` 收集页面状态。用户操作通过 `MainAction` 进入 ViewModel，ViewModel 发布不可变 `StateFlow<MainUiState>`；服务器表单草稿也属于 UI state，密码只存在内存，不进入持久设置。
-- ViewModel 通过构造参数接收 `SyncRepository`，由应用层 `MainViewModelFactory` 组装 Android 实现；接口使用 `SourceRoot`、`SyncSnapshot`、`ServerConnection` 等应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 负责 SAF 授权与来源重叠检查。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
+- ViewModel 通过构造参数接收 domain 层的 `SyncRepository` 端口，由 `MainViewModelFactory` 注入 Android data 实现；进程级 `SyncRepositoryProvider` 惰性共享 Repository（及其 `BackupDatabase`），避免每个 Factory/ViewModel 重复构造数据库。共享资源不由 ViewModel 关闭。接口使用 `domain.model` 中的应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 只转发选择结果，数据层 `SourceSelection` 在 I/O dispatcher 上负责 SAF 读取授权、来源重叠检查与保存。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
+- `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通确认和大量移除二次确认。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。`pendingPlan` 仅在 `StateFlow.update` 外赋值，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
+- `SyncExecutor` 将扫描和远端清单映射为领域输入。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。执行使用同一份内存扫描快照，重新读取远端清单和数据库记录并重算，核对整个领域结果和独立的二次批准后才允许远端写入。执行入口的进程内互斥仅针对当前单任务 repository 实例，不扩展为多任务调度。扫描快照留在 ViewModel 内存，页面只拿统计及最多 8 条文件样例。页面串行化不是跨实例运行锁，也不提供进程恢复。
 - 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。Room schema、operation journal 与进程死亡恢复尚未实现。
 - Kotlin、Jetpack Compose、Gradle Kotlin DSL；namespace 与 application ID 为 `mirujam.mirusync`，`minSdk = 30`、`targetSdk = 37`、Java source/target compatibility 为 11，具体版本以 Gradle 配置为准。
 - 依赖版本集中在 `gradle/libs.versions.toml`。SMBJ 0.15.0 当前用于 SMB 连接和文件操作；库能力不等于目标 NAS 已通过实机兼容验证。
@@ -24,18 +26,30 @@ Compose UI (MainActivity)
             ├── SyncExecutor + SQLiteOpenHelper
             └── SmbRemoteStorage (SMBJ 0.15.0)
 
-Planned: Room / DataStore / operation journal / WorkManager / independent use cases
+待完善：来源身份、持久化扫描、操作日志与中断对账
 ```
 
 差异算法不依赖 SMBJ 类型，SMB 调用集中在 `SmbRemoteStorage`。当前实现尚未抽象通用 `RemoteStorage` 接口，也未验证所有 NAS 对 SMB rename/replace 的行为；设备兼容性结论必须通过目标服务器实测后记录。
+
+## 当前规模下的设计取舍
+
+保留单模块、单屏 ViewModel、`MainAction`、只读 `StateFlow`、手动注入和 `SyncRepository` 接口。`SyncPlanner` 处理文件差异，`SyncPlanning` 处理任务范围及批准条件，`SyncExecutionGate` 负责互斥。三者各有独立规则，继续保留。
+
+以下是下一轮调整方向，交付顺序见[开发路线](IMPLEMENTATION_PLAN.md)。
+
+- **来源配置**由 Repository 统一读写。增删操作读取最新配置，串行校验并保存，成功后返回已保存列表。授权状态单独查询，ViewModel 不再传回缓存列表覆盖存储。出现多页面或后台写入后再考虑用 Flow 观察配置和运行记录。
+- **快照与模型**在 SAF 边界生成平台无关的 `SyncSnapshot`，保留来源身份、文档标识及可空元数据。预览和执行直接消费快照，打开文件时再解析 URI。保留规划需要的精简输入，合并字段和含义相同的 `ExecutionSummary` 与 `SyncExecutionResult`。
+- **页面状态**让已预览的计划与对应快照一起失效。完整数据留在内部，页面接收摘要和操作明细。加载失败由操作结果决定，提示文本仅供展示。按需提取编辑、确认等事件处理函数和私有 Composable。
+- **错误与进度**显式映射协议错误，保留授权失效、目标冲突、计划变化和网络失败等分类。数据层报告阶段与数量，UI 负责文案。大集合统计及映射在后台完成。
+- **按需求选型**先用现有 SQLite 实现约束、事务和迁移。查询和迁移复杂度增加时评估 Room，配置需要响应式更新时评估 DataStore。出现自动同步需求时评估 WorkManager。多个入口复用复杂流程时再提取 UseCase。暂不引入多模块、DI 框架或逐方法转发层。
 
 ## 推荐包边界
 
 ```text
 mirujam.mirusync/
   data/                 SourceScanner、SQLiteOpenHelper、SMBJ 客户端及 RepositoryResult 映射
-  data/repository/      SyncRepository 与 AndroidSyncRepository
-  domain/               不依赖 Android/data 的同步 planner 与计划模型
+  data/repository/      AndroidSyncRepository 与平台数据源适配
+  domain/               SyncRepository 端口、同步 planner 与纯 Kotlin 应用契约模型
   ui/                   Compose 页面、MainViewModel、MainUiState/MainAction
   worker/               尚未实现；后续 WorkManager 入口
   security/             尚未实现独立凭据存取层
@@ -59,7 +73,7 @@ mirujam.mirusync/
 
 当前 SharedPreferences 保存一个服务器任务的非秘密配置和 SAF 来源 URI；SQLiteOpenHelper 保存成功文件记录与最近运行摘要。未实现 Room/DataStore、operation journal、多任务关系或专用凭据存取层。服务器密码不持久化，由用户在内存表单中提供；不得写入日志或持久化存储。若未来增加凭据保存，需采用 Android 适用的密钥保护方案，不要自创加密算法。
 
-建议持久化的文件记录字段：`taskId`、`sourceId`、规范化的 `relativePath`、可选 URI/document ID、可空 size、可空 modified time、可空 SHA-256、上次成功上传时的源快照、远端相对路径、最近一次完整扫描标识及状态。采用 `(taskId, sourceId, relativePath)` 唯一键。大小、时间和路径信息不能单独证明内容绝对相同；规划器须清晰区分“快速元数据策略”和“内容校验策略”。
+建议持久化的文件记录字段：`taskId`、`sourceId`、规范化的 `relativePath`、可选 URI/document ID、可空 size、可空 modified time、可空 SHA-256、上次成功上传时的源快照、远端相对路径、最近一次完整扫描标识及状态。首版可沿用目标 `task_key`，以 `(task_key, source_id, path)` 唯一标识记录，另行检查同一目标下跨来源的路径冲突。`source_id` 在添加来源时生成并持久化。配置、扫描、历史记录和执行校验使用同一标识。旧记录无法确认归属时保留为只读历史，禁止据此覆盖或移除。大小、时间和路径信息不能单独证明内容绝对相同；规划器须清晰区分“快速元数据策略”和“内容校验策略”。
 
 当前运行表仅保存开始时间、最终状态和摘要；同步操作没有持久化 journal，进程死亡后的恢复尚未实现。后续运行记录应增加阶段、扫描完整性与取消状态；操作记录应能识别临时上传、校验、发布或回收站移动的完成状态。
 
@@ -73,7 +87,7 @@ mirujam.mirusync/
 
 ## 并发与任务执行
 
-- 同一任务同一时刻只运行一个 sync run；不同任务可串行首发，确保服务器与 SAF 提供程序负载可控。
+- 当前单任务由进程共享的 `AndroidSyncRepository` 在 `execute` 入口使用非排队 `Mutex.tryLock` 互斥：并发调用立即返回 `BUSY` 中文失败，不进入执行器，也不写运行记录或访问远端；调用方需重新预览后主动重试。锁持有至执行及其取消清理结束，finally 释放；这仅覆盖当前进程，不提供跨进程或进程死亡恢复保证。
 - SAF I/O、哈希、SMB I/O 不运行在主线程。执行循环在文件操作边界检查协程取消；SMBJ 调用是同步阻塞调用，取消不保证即时中断当前网络操作，需结合客户端超时和资源关闭处理。
 - 当前大文件使用固定 128 KiB 缓冲区流式传输，不整体载入 RAM；SMBJ 客户端配置 60 秒连接/读取超时。尚未实现自动重试与退避。目标设计应为可重试网络错误设置有限重试，并排除权限、认证和冲突错误。
 - 前台可见的手动长任务应遵从目标 SDK 的后台/前台服务规则；后台定时功能后续用 WorkManager，WorkManager 不承诺准点运行。不要把任务计划和 UI 生命周期绑定。
