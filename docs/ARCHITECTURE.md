@@ -3,12 +3,12 @@
 ## 当前工程基线
 
 - Android Gradle 工程位于仓库根目录，单模块 `:app`。
-- UI 采用 MVVM + 单向数据流：`MainActivity` 负责 Compose 渲染和平台 Activity Result（SAF 目录选择）；`MainViewModel` 暴露不可变 `StateFlow<MainUiState>` 并通过 `MainAction` 处理用户事件；`AndroidSyncRepository` 封装 SAF、SQLite、SMB 和同步编排。
+- UI 采用 MVVM + 单向数据流：`MainActivity` 负责 Compose 渲染和平台 Activity Result（SAF 目录选择及局域网权限）；`MainViewModel` 暴露不可变 `StateFlow<MainUiState>` 并通过 `MainAction` 处理用户事件；`AndroidSyncRepository` 封装 SAF、SQLite、SMB 和同步编排。
 - ViewModel 使用 `viewModelScope` 执行可取消工作，Compose 使用 `collectAsStateWithLifecycle()` 收集页面状态。用户操作通过 `MainAction` 进入 ViewModel，ViewModel 发布不可变 `StateFlow<MainUiState>`；服务器表单草稿也属于 UI state，密码只存在内存，不进入持久设置。
-- ViewModel 通过构造参数接收 domain 层的 `SyncRepository` 端口，由 `MainViewModelFactory` 注入 Android data 实现；进程级 `SyncRepositoryProvider` 惰性共享 Repository（及其 `BackupDatabase`），避免每个 Factory/ViewModel 重复构造数据库。共享资源不由 ViewModel 关闭。接口使用 `domain.model` 中的应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 只转发选择结果，数据层 `SourceSelection` 在 I/O dispatcher 上负责 SAF 读取授权、来源重叠检查与保存。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
-- `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通确认和大量移除二次确认。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。已预览的计划与对应快照作为一对在 `StateFlow.update` 外保存，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
+- ViewModel 通过构造参数接收 domain 层的 `SyncRepository` 端口，由 `MainViewModelFactory` 注入 Android data 实现；进程级 `SyncRepositoryProvider` 惰性共享 Repository（及其 `BackupDatabase`），避免每个 Factory/ViewModel 重复构造数据库。共享资源不由 ViewModel 关闭。接口使用 `domain.model` 中的应用契约，不暴露 Android Uri、scanner 或 SMB 类型。Compose Screen 只接收不可变 UI state 和 action 回调；Activity 转发选择结果并处理局域网权限，数据层 `SourceSelection` 在 I/O dispatcher 上负责 SAF 读取授权、来源重叠检查与保存。任务 key 由 domain 纯函数统一计算。数据 Repository 将契约映射为 SAF/SMB 实现模型，并把 SMB 结果映射为通用仓库结果。
+- `Operation` 表示当前页面唯一在途操作；`Confirmation` 区分普通执行、大量移除二次确认和本地任务移除。设置编辑副本与生效配置分离，取消编辑不改变同步目标。保存设置或变更来源后丢弃扫描及预览；预览重试先使旧计划失效，预览失败/取消及执行完成/失败/取消均不能保留可执行的旧计划。已预览的计划与对应快照作为一对在 `StateFlow.update` 外保存，更新闭包保持纯状态变换。预览与执行分别输入密码，密码不进入配置或计划。
 - `SyncExecutor` 直接把平台无关快照和远端清单传给规划器，不复制整批文件元数据。纯 Kotlin `SyncPlanning` 按当前来源筛选任务记录、检查目标根、调用 `SyncPlanner` 并计算确认阈值。`SyncPreviewResult` 包含 `SyncPlan`、文件数阈值和是否创建目标根，回收站数量及二次确认要求由此派生。ViewModel 保留原结果并映射为 UI 状态。预览校验并绑定最新的已持久化扫描 ID，执行消费一次性预览。含回收站操作时在执行锁及配置锁内复扫，按路径与元数据比较文件和目录集合（忽略顺序与新 ID），重读远端和记录并重算整个计划；移除阶段再复核候选，在每次 rename 前重新确认本地证据。锁内使用不再获取配置锁的扫描入口。快照目前也留在 ViewModel 内存，页面只拿简要统计；锁与审批不跨进程。
-- 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。SQLite v6 已实现操作日志和进程中断恢复；未引入 Room。
+- 当前仍使用 SharedPreferences 保存非秘密的单任务配置及来源 URI；数据库为 SQLiteOpenHelper。SQLite v7 在 v6 操作日志和进程中断恢复基础上增加运行完成时间与首个问题路径；未引入 Room。
 - Kotlin、Jetpack Compose、Gradle Kotlin DSL；namespace 与 application ID 为 `mirujam.mirusync`，`minSdk = 30`、`targetSdk = 37`、Java source/target compatibility 为 11，具体版本以 Gradle 配置为准。
 - 依赖版本集中在 `gradle/libs.versions.toml`。SMBJ 0.15.0 当前用于 SMB 连接和文件操作；库能力不等于目标 NAS 已通过实机兼容验证。
 
@@ -16,7 +16,7 @@
 
 ```text
 Compose UI (MainActivity)
-  ├── SAF Activity Result launcher
+  ├── SAF / local network permission Activity Result launchers
   ├── MainScreen (state rendering + action callbacks)
   └── MainViewModel + StateFlow<MainUiState> + MainAction
        └── SyncRepository (application contracts)
@@ -62,10 +62,10 @@ mirujam.mirusync/
 - 使用 `ACTION_OPEN_DOCUMENT_TREE`（Compose 可用 Activity Result 封装）选择用户明确指定的文件夹。
 - 成功后以 `takePersistableUriPermission` 保存读取授权。镜像源不请求写授权。保存 tree URI 与展示信息，不把临时路径假设成可重启访问的文件路径。
 - 当前通过 `DocumentsContract` 递归查询每层条目，读取 document ID、display name、MIME、size、last modified；大小或修改时间可为空。查询逐层执行，检查 Android `DocumentsContract` 的 `EXTRA_LOADING`、`EXTRA_ERROR`、`EXTRA_INFO` 及 `ContentResolver.EXTRA_TOTAL_COUNT`。存在加载、错误、可能缺项的提示或未知/不匹配总数时要求重扫；不推测 provider 私有分页协议，也无法识别 provider 未报告的遗漏。
-- 当前扫描器保存 document URI，执行上传时使用 `ContentResolver.openInputStream` 读取；禁止将 URI 转成 `File` 路径后假定可访问。未来若增加独立数据源抽象，可封装为 `SourceDocument`。
+- 扫描根和子项检查 `COLUMN_FLAGS`，缺失、`FLAG_PARTIAL`、虚拟文档或负大小会使扫描不完整。`SourceScanner.verifiedSize` 在 `ContentResolver.openInputStream` 前和发布前核对单行查询、状态、文档标识、文件名、非目录类型、大小和可空修改时间。不能确定大小时不发布。使用 document URI 读流，不转 `File`，不请求写权限。
 - 扫描在 I/O dispatcher 进行；`ScanStore` 以 256 条为批写入文件和目录，最后事务将来源扫描发布为 `COMPLETE`。保留最新尝试及最后成功版本；下次扫描将遗留的 `SCANNING` 标为中断，并清理非当前任务或已移除来源的扫描。历史版本不作为执行证据。规划仍将快照和索引读入内存；已有万级纯 JVM planner 数据，设备端峰值内存未实测。
 - 对 SAF 不宣称存在通用可靠的增量目录变更通知。每次同步可重枚举树并与本地数据库比较；重枚举不等于重新传输文件。
-- 无法取得修改时间时用大小辅助；属性相同但内容可能变更时，按策略做 SHA-256 校验或提供完整验证。内容流只读取一次时可边读边哈希。
+- 无法取得修改时间时用大小辅助。当前快速跳过不回读内容，可能漏检同大小、同时间的修改；SHA-256 用于上传校验与回收前核对，尚无可选的全量一致性检查。
 - Android 11 对某些位置（例如存储根、部分特殊目录）施加系统选择器限制；遇到不能选择的目录时解释并提供可行路径，不申请 `MANAGE_EXTERNAL_STORAGE` 作为默认绕过方案。
 - 不以 MediaStore 作为唯一数据源：它适合媒体索引查询，但本产品必须支持任意非媒体文件。
 
@@ -75,12 +75,14 @@ mirujam.mirusync/
 
 建议持久化的文件记录字段：`taskId`、`sourceId`、规范化的 `relativePath`、可选 URI/document ID、可空 size、可空 modified time、可空 SHA-256、上次成功上传时的源快照、远端相对路径、最近一次完整扫描标识及状态。首版可沿用目标 `task_key`，以 `(task_key, source_id, path)` 唯一标识记录，另行检查同一目标下跨来源的路径冲突。`source_id` 在添加来源时生成并持久化。配置、扫描、历史记录和执行校验使用同一标识。旧记录无法确认归属时保留为只读历史，禁止据此覆盖或移除。大小、时间和路径信息不能单独证明内容绝对相同；规划器须清晰区分“快速元数据策略”和“内容校验策略”。
 
-SQLite v6 迁移保留旧运行，未绑定目标的旧行不进入当前目标历史。`OperationJournal` 保存任务、来源、正式与暂存路径、校验摘要和阶段；先持久化 rename 意图，收到服务器确认后再以单一事务提交成功索引与完成阶段。数据库首次打开时将遗留 `RUNNING` 标为 `INTERRUPTED`。保存目标或取消执行后刷新目标历史。启动不保存凭据、也不自动连接；对当前目标提供凭据后，通过连接测试、预览或执行入口只读核对未完成操作。
+`LocalSettingsDataSource` 在配置锁和 I/O dispatcher 内用 `commit()` 保存，磁盘提交失败后当前实例拒绝再信任内存中的设置。选择器返回后先在 UI 确认映射，再校验并持久化；重新授权须在最新配置中匹配 URI、ID 和别名。移除任务比对用户确认的配置与来源集合后，一次提交移除相关键，再尝试释放读授权，不访问远端。`allowBackup=false`，并在 `backup_rules.xml`、`data_extraction_rules.xml` 排除数据库与偏好设置；不能据此保证所有厂商换机工具的行为。
+
+SQLite v6 迁移保留旧运行，未绑定目标的旧行不进入当前目标历史。v7 为 `runs` 增加可空 `finished` 与 `problem_path`，不推测旧时间或路径。`RunHistory` 依 `task_key` 和 rowid 取最近 20 条，另查最后一次成功的完成时间；时间只展示，不参与批准或排序。`OperationJournal` 保存任务、来源、正式与暂存路径、校验摘要和阶段；先持久化 rename 意图，收到服务器确认后再以单一事务提交成功索引与完成阶段。数据库首次打开时将遗留 `RUNNING` 标为 `INTERRUPTED`。保存目标或取消执行后刷新目标历史。启动不保存凭据、也不自动连接；对当前目标提供凭据后，通过连接测试、预览或执行入口只读核对未完成操作。
 
 ## 路径与安全
 
 - 远端路径使用组件列表或专门类型构造，不能把用户输入直接拼入协议路径。拒绝绝对路径、`.`、`..`、NUL 和 SMB 分隔符注入，处理 Unicode 和大小写碰撞。
-- 保留原始相对路径和名字，不默默改写 Unicode；服务器大小写不敏感导致重名时报告冲突，不覆盖。
+- `pathKey` 只用于冲突检测：ASCII 小写，非 ASCII 经大小写转换及 NFC 比较。保留原始名字，不等同所有 NAS 的比较规则。目标根排除内部目录名，拒绝尾点、尾空格、控制字符及 SMB 特殊字符。列目录逐层开句柄检查重解析点，并直接遍历目录句柄；源与远端均不猜测非法路径的替代名称。
 - 任务拥有一个明确的远端根。所有 list/write/move/delete 必须验证目标仍位于该根内。
 - 凭据不进入日志。错误信息可显示主机和 share 名，但避免泄露账号秘密。
 - SMB 只在用户配置的可信网络中使用。面向公网远程访问建议用户使用 VPN；不要建议直接暴露 TCP 445。
@@ -89,6 +91,9 @@ SQLite v6 迁移保留旧运行，未绑定目标的旧行不进入当前目标�
 
 - 当前单任务由进程共享的 `AndroidSyncRepository` 在 `execute` 入口使用非排队 `Mutex.tryLock` 互斥：并发调用立即返回 `BUSY` 中文失败，不进入执行器，也不写运行记录或访问远端；调用方需重新预览后主动重试。锁持有至执行及其取消清理结束，finally 释放；这仅覆盖当前进程，不提供跨进程或进程死亡恢复保证。
 - SAF I/O、哈希、SMB I/O 不运行在主线程。执行循环在文件操作边界检查协程取消；SMBJ 调用是同步阻塞调用，取消不保证即时中断当前网络操作，需结合客户端超时和资源关闭处理。
-- 当前大文件使用固定 128 KiB 缓冲区流式传输，不整体载入 RAM；SMBJ 客户端配置 60 秒连接/读取超时。尚未实现自动重试与退避。目标设计应为可重试网络错误设置有限重试，并排除权限、认证和冲突错误。
+- 大文件以 128 KiB 应用缓冲区读流；SMBJ 配置 60 秒读、写、事务及 socket 读取超时，不保证 TCP 建连或取消总时长。运行中传输失败停止，不自动重试或重放不确定写入。`SyncExecutor.Run` 每次独立计数；`SMB2Writer` 的同步进度回调按写响应累计字节，发布和回收仅在服务器确认且本地事务成功后计件。
+- `withSmbSession` 在 I/O dispatcher 内按一次测试、一次预览或一次执行分别创建客户端，单次作用域内串行复用连接、会话与 `DiskShare`，不跨操作留存密码或句柄。禁用目录租约，回收阶段重新打开目录枚举，不复用预览清单。共享、连接由 `use` 关闭，最后擦除应用的密码副本并关闭客户端。SQLite 写入异常不会被当作成功的传输。
+- Android 17 局域网限制参见 [Android 官方说明](https://developer.android.com/privacy-and-security/local-network-permission)。当前 target 37；`MainActivity` 在 API 37+ 的 SMB 入口检查并按需请求 `ACCESS_LOCAL_NETWORK`，Repository 在连接和配置复核时再检查。要求新授权时丢弃可执行预览，授权回调只提示用户重试；本地设置和扫描不依赖该权限。该策略面向局域网 NAS，也会要求通过 VPN 或其他地址访问的用户授权，实机待验。
+- 核对依据：本地 SDK 37.2 `DocumentsContract`、`SharedPreferences`、`FullBackup` 源码，以及 [SMBJ 0.15.0 发布源码](https://repo.maven.apache.org/maven2/com/hierynomus/smbj/0.15.0/smbj-0.15.0-sources.jar) 与 POM（Apache-2.0）。`SmbConfig` 默认列出 SMB 2.0.2、2.1、3.0、3.0.2、3.1.1；Android 分支默认注册 NTLM，不据此承诺 Kerberos、协商版本、加密或特定 NAS 可用。
 - 前台可见的手动长任务应遵从目标 SDK 的后台/前台服务规则；后台定时功能后续用 WorkManager，WorkManager 不承诺准点运行。不要把任务计划和 UI 生命周期绑定。
 - 上传采用远端临时文件，成功并验证后才发布最终路径；正式发布仅允许不覆盖 rename：SMBJ 0.15.0 的 `FileRenameInformation` 无法将替换绑定到已验证的目标对象。现有目标即使哈希与同来源记录相符亦保留并报冲突。设备/NAS 分享模式及 rename 行为待实测。
