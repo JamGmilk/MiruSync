@@ -3,6 +3,7 @@ package mirujam.mirusync.data.repository
 import android.content.SharedPreferences
 import android.net.Uri
 import androidx.core.content.edit
+import mirujam.mirusync.domain.model.ServerSettings
 
 internal data class PersistedSource(val uri: Uri, val alias: String, val label: String)
 

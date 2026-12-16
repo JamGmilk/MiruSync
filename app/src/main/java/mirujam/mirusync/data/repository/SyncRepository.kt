@@ -5,31 +5,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.SourceScanner
-import mirujam.mirusync.data.remote.SmbConfig
 import mirujam.mirusync.data.remote.SmbRemoteStorage
 import mirujam.mirusync.data.remote.SyncExecutor
-
-interface SyncRepository {
-    suspend fun loadServerSettings(): ServerSettings
-    suspend fun saveServerSettings(settings: ServerSettings)
-    suspend fun sources(): List<SourceRoot>
-    suspend fun saveSources(sources: List<SourceRoot>)
-    suspend fun removeSource(uri: String)
-    suspend fun scan(sources: List<SourceRoot>, onProgress: suspend (String) -> Unit): SyncSnapshot
-    suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String): RepositoryResult<SyncPreviewResult>
-    suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: List<String>, approveBulkDeletes: Boolean, onProgress: suspend (String) -> Unit): RepositoryResult<SyncExecutionResult>
-    suspend fun testConnection(connection: ServerConnection): RepositoryResult<String>
-    suspend fun latestRun(): RunSummary?
-    fun close()
-}
+import mirujam.mirusync.domain.SyncRepository
+import mirujam.mirusync.domain.model.RepositoryResult
+import mirujam.mirusync.domain.model.RunSummary
+import mirujam.mirusync.domain.model.ServerConnection
+import mirujam.mirusync.domain.model.ServerSettings
+import mirujam.mirusync.domain.model.SourceRoot
+import mirujam.mirusync.domain.model.SyncExecutionResult
+import mirujam.mirusync.domain.model.SyncPreviewResult
+import mirujam.mirusync.domain.model.SyncSnapshot
 
 class AndroidSyncRepository(context: Context) : SyncRepository {
     private val appContext = context.applicationContext
     private val settings = LocalSettingsDataSource(appContext.getSharedPreferences("mirusync", Context.MODE_PRIVATE))
+    private val sourceSelection = SourceSelection(appContext.contentResolver, settings)
     private val database = BackupDatabase(appContext)
     private val scanCoordinator = SourceScanCoordinator(SourceScanner(appContext.contentResolver))
     private val remote = SmbRemoteStorage()
     private val executor = SyncExecutor(appContext.contentResolver, database, remote)
+    private val executionGate = SyncExecutionGate()
 
     override suspend fun loadServerSettings(): ServerSettings = withContext(Dispatchers.IO) {
         settings.loadServerSettings()
@@ -48,11 +44,8 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
             .map { SourceRoot(it.uri.toString(), it.alias, it.label) }
     }
 
-    override suspend fun saveSources(sources: List<SourceRoot>) = withContext(Dispatchers.IO) {
-        settings.saveSources(sources.map { SourceRoot ->
-            PersistedSource(android.net.Uri.parse(SourceRoot.uri), SourceRoot.alias, SourceRoot.label)
-        })
-    }
+    override suspend fun addSource(uri: String, current: List<SourceRoot>): RepositoryResult<SourceRoot> =
+        withContext(Dispatchers.IO) { sourceSelection.addSource(uri, current) }
 
     override suspend fun removeSource(uri: String) = withContext(Dispatchers.IO) {
         val parsedUri = android.net.Uri.parse(uri)
@@ -68,18 +61,16 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     }
 
     override suspend fun scan(sources: List<SourceRoot>, onProgress: suspend (String) -> Unit): SyncSnapshot =
-        SyncSnapshot.fromDataScan(
-            scanCoordinator.scan(
-                sources.map { PersistedSource(android.net.Uri.parse(it.uri), it.alias, it.label) },
-                onProgress
-            )
-        )
+        withContext(Dispatchers.IO) {
+            val roots = sources.map { PersistedSource(android.net.Uri.parse(it.uri), it.alias, it.label) }
+            scanCoordinator.scan(roots, onProgress).toContractSnapshot()
+        }
 
     override suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String): RepositoryResult<SyncPreviewResult> {
         val config = connection.toSmbConfig()
         return try {
-            executor.preview(config, scan.toDataScan(), taskKey).map {
-                SyncPreviewResult(it.operations, it.quarantineCount, it.requiresBulkDeleteConfirmation, it.targetWillBeCreated)
+            withContext(Dispatchers.IO) {
+                executor.preview(config, scan.toDataScan(), taskKey).map { it }
             }
         } finally {
             config.password.fill('\u0000')
@@ -87,15 +78,18 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         }
     }
 
-    override suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: List<String>, approveBulkDeletes: Boolean, onProgress: suspend (String) -> Unit): RepositoryResult<SyncExecutionResult> {
-        val config = connection.toSmbConfig()
-        return try {
-            executor.execute(config, scan.toDataScan(), taskKey, expectedPlan, approveBulkDeletes, onProgress).map {
-                SyncExecutionResult(it.runId, it.uploaded, it.skipped, it.quarantined, it.failed, it.bytesSent)
+    override suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: SyncPreviewResult, approveBulkDeletes: Boolean, onProgress: suspend (String) -> Unit): RepositoryResult<SyncExecutionResult> {
+        return executionGate.tryExecute(connection.password) {
+            val config = connection.toSmbConfig()
+            try {
+                withContext(Dispatchers.IO) {
+                    executor.execute(config, scan.toDataScan(), taskKey, expectedPlan, approveBulkDeletes, onProgress).map {
+                        SyncExecutionResult(it.runId, it.uploaded, it.skipped, it.quarantined, it.failed, it.bytesSent)
+                    }
+                }
+            } finally {
+                config.password.fill('\u0000')
             }
-        } finally {
-            config.password.fill('\u0000')
-            connection.password.fill('\u0000')
         }
     }
 
@@ -113,5 +107,4 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         database.latestRun()?.let { RunSummary(status = it.first, summary = it.second) }
     }
 
-    override fun close() = database.close()
 }

@@ -1,0 +1,42 @@
+package mirujam.mirusync.domain.model
+
+/** Application boundary for a completed or incomplete source enumeration. */
+data class SyncFile(
+    val relativePath: String,
+    val size: Long?,
+    val modifiedMillis: Long?,
+    val documentUri: String?
+)
+
+data class SyncSnapshot(
+    val files: List<SyncFile>,
+    val complete: Boolean,
+    val errors: List<String>,
+    val visitedDirectories: Int,
+    val sourceAliases: Set<String>,
+    val sourceUris: Set<String>
+)
+
+data class SourceRoot(val uri: String, val alias: String, val label: String)
+
+data class RunSummary(val status: String, val summary: String)
+
+data class ServerSettings(
+    val taskName: String = "Android 设备照片备份",
+    val host: String = "",
+    val port: String = "445",
+    val share: String = "",
+    val remoteRoot: String = "AndroidDevice",
+    val username: String = "",
+    val domain: String = ""
+)
+
+data class ServerConnection(
+    val host: String,
+    val port: String,
+    val share: String,
+    val username: String,
+    val domain: String,
+    val password: CharArray,
+    val remoteRoot: String
+)

@@ -10,32 +10,33 @@ import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.SourceScanResult
 import mirujam.mirusync.domain.ScannedFile as PlannerFile
 import mirujam.mirusync.domain.PlannedAction
+import mirujam.mirusync.domain.SyncPlanning
+import mirujam.mirusync.domain.SyncPlanning.ExecutionDecision
+import mirujam.mirusync.domain.model.SyncPreviewResult
 import mirujam.mirusync.domain.RemoteFile
 import mirujam.mirusync.domain.SyncedRecord
 import mirujam.mirusync.domain.SyncPlanner
 import java.util.UUID
 
 data class ExecutionSummary(val runId: String, val uploaded: Int, val skipped: Int, val quarantined: Int, val failed: Int, val bytesSent: Long)
-data class SyncPreview(val operations: List<String>, val quarantineCount: Int, val requiresBulkDeleteConfirmation: Boolean, val targetWillBeCreated: Boolean)
+
 
 /** Serial run coordinator. Successful file ownership is persisted only after verified publication. */
 class SyncExecutor(private val resolver: ContentResolver, private val database: BackupDatabase, private val remote: SmbRemoteStorage) {
-    suspend fun preview(config: SmbConfig, scan: SourceScanResult, taskKey: String): SmbResult<SyncPreview> = withContext(Dispatchers.IO) {
+    suspend fun preview(config: SmbConfig, scan: SourceScanResult, taskKey: String): SmbResult<SyncPreviewResult> = withContext(Dispatchers.IO) {
         if (!scan.complete || scan.sourceAliases.isEmpty() || scan.sourceUris.isEmpty()) return@withContext SmbResult.Failure(SmbResult.Category.INVALID_CONFIGURATION, "扫描不完整或没有有效来源，已禁止远端删除计划")
         val listing = remote.listFiles(config)
         if (listing !is SmbResult.Success) return@withContext listing.asFailure("无法读取远端清单")
-        val records = activeSourceRecords(scan, database.records(taskKey))
-        if (!listing.value.rootExists && records.isNotEmpty()) return@withContext SmbResult.Failure(SmbResult.Category.TARGET_MISSING, "任务目标目录不存在；为保护远端备份，未生成删除计划。请确认目标后重建并重新预览")
-        val plan = SyncPlanner.plan(scan.files.map { PlannerFile(it.relativePath, it.size, it.modifiedMillis) }, true, records, listing.value.files.map { RemoteFile(it.relativePath, it.size) })
-        val threshold = maxOf(20, (records.size * 0.05).toInt())
-        SmbResult.Success(SyncPreview(plan.operations.map { "${it.action} · ${it.relativePath} · ${it.reason}" }, plan.quarantines, plan.quarantines >= threshold, !listing.value.rootExists))
+        val plan = planSync(scan, database.records(taskKey), listing.value)
+            ?: return@withContext SmbResult.Failure(SmbResult.Category.TARGET_MISSING, "任务目标目录不存在；为保护远端备份，未生成删除计划。请确认目标后重建并重新预览")
+        SmbResult.Success(plan)
     }.also { config.password.fill('\u0000') }
 
     suspend fun execute(
         config: SmbConfig,
         scan: SourceScanResult,
         taskKey: String,
-        expectedPlan: List<String>,
+        expectedPlan: SyncPreviewResult,
         approveDeletes: Boolean,
         onProgress: suspend (String) -> Unit = {}
     ): SmbResult<ExecutionSummary> = withContext(Dispatchers.IO) {
@@ -50,13 +51,13 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
             val listing = remote.listFiles(config)
             if (listing !is SmbResult.Success) return@withContext fail(runId, started, (listing as SmbResult.Failure).message)
             val taskRecords = database.records(taskKey)
-            val records = activeSourceRecords(scan, taskRecords)
-            if (!listing.value.rootExists && records.isNotEmpty()) return@withContext fail(runId, started, "任务目标目录不存在，为防止将整个备份当作删除，已停止同步。请重新确认目标并预览")
-            val plan = SyncPlanner.plan(scan.files.map { PlannerFile(it.relativePath, it.size, it.modifiedMillis) }, true, records, listing.value.files.map { RemoteFile(it.relativePath, it.size) })
-            val actualPlan = plan.operations.map { "${it.action} · ${it.relativePath} · ${it.reason}" }
-            if (actualPlan != expectedPlan) return@withContext fail(runId, started, "本地或远端状态已变化，请重新预览")
-            val deleteThreshold = maxOf(20, (records.size * 0.05).toInt())
-            if (plan.quarantines >= deleteThreshold && !approveDeletes) return@withContext fail(runId, started, "删除数量达到保护阈值，需确认本次计划")
+            val plan = planSync(scan, taskRecords, listing.value)
+                ?: return@withContext fail(runId, started, "任务目标目录不存在，为防止将整个备份当作删除，已停止同步。请重新确认目标并预览")
+            when (SyncPlanning.checkExecution(plan, expectedPlan, approveDeletes)) {
+                ExecutionDecision.PLAN_CHANGED -> return@withContext fail(runId, started, "本地或远端状态已变化，请重新预览")
+                ExecutionDecision.CONFIRMATION_REQUIRED -> return@withContext fail(runId, started, "删除数量达到保护阈值，需确认本次计划")
+                ExecutionDecision.ALLOWED -> Unit
+            }
             val rootReady = remote.ensureTaskRoot(config)
             if (rootReady !is SmbResult.Success) return@withContext fail(runId, started, (rootReady as SmbResult.Failure).message)
             var uploaded = 0
@@ -119,10 +120,15 @@ class SyncExecutor(private val resolver: ContentResolver, private val database: 
         }
     }
 
-    private fun activeSourceRecords(scan: SourceScanResult, records: List<SyncedRecord>): List<SyncedRecord> {
-        val aliases = scan.sourceAliases
-        return records.filter { it.relativePath.substringBefore('/') in aliases }
-    }
+    private fun planSync(scan: SourceScanResult, records: List<SyncedRecord>, listing: RemoteListing) =
+        SyncPlanning.plan(
+            scannedFiles = scan.files.map { PlannerFile(it.relativePath, it.size, it.modifiedMillis) },
+            scanComplete = scan.complete,
+            sourceAliases = scan.sourceAliases,
+            taskRecords = records,
+            remoteFiles = listing.files.map { RemoteFile(it.relativePath, it.size) },
+            rootExists = listing.rootExists
+        )
 
     private fun metadataStillMatches(uri: android.net.Uri, expectedSize: Long?, expectedModified: Long?): Boolean = try {
         resolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)?.use { cursor ->

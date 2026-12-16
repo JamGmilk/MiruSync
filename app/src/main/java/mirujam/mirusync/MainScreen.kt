@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -37,8 +38,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -46,7 +47,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import mirujam.mirusync.ui.MainAction
-import mirujam.mirusync.ui.ConnectionInput
+import mirujam.mirusync.ui.Operation
+import mirujam.mirusync.ui.Confirmation
 import mirujam.mirusync.ui.MainUiState
 
 @Composable
@@ -56,29 +58,27 @@ fun MiruSyncScreen(
     onPickSource: () -> Unit
 ) {
     val sources = uiState.sources
-    val draft = uiState.draft
+    val draft = uiState.settings
     val taskName = draft.taskName
     val host = draft.host
     val port = draft.port
     val share = draft.share
     val remoteRoot = draft.remoteRoot
     val username = draft.username
-    val domain = draft.domain
-    val password = draft.password
+    val password = uiState.password
     val scan = uiState.scan
-    val scanning = uiState.scanning
+    val scanning = uiState.operation == Operation.SCANNING
     val scanProgress = uiState.scanProgress
-    val showServer = uiState.serverDialogVisible
     val message = uiState.message
-    val connectionChecking = uiState.connectionChecking
+    val connectionChecking = uiState.operation == Operation.TESTING
     val connectionStatus = uiState.connectionStatus
     val preview = uiState.preview
     val previewOperations = preview?.operations
-    val confirmBulkDeletes = uiState.confirmBulkDeletes
+    val confirmBulkDeletes = uiState.confirmation == Confirmation.BULK_DELETE
     val syncBusy = uiState.syncBusy
     val syncStatus = uiState.syncStatus
     val lastRun = uiState.lastRun
-    val confirmDeletes = uiState.confirmDeletes
+    val confirmDeletes = uiState.confirmation != Confirmation.NONE
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -96,7 +96,7 @@ fun MiruSyncScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { onAction(MainAction.ShowServerDialog) }) {
+                    IconButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.ShowServerDialog) }) {
                         Icon(Icons.Filled.Settings, contentDescription = "服务器设置")
                     }
                 }
@@ -108,6 +108,9 @@ fun MiruSyncScreen(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
+            if (uiState.operation == Operation.LOAD_FAILED) item {
+                Button(onClick = { onAction(MainAction.RetryLoad) }) { Text("重新加载设置") }
+            }
             item {
                 Card(shape = RoundedCornerShape(28.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary)) {
                     Column(Modifier.fillMaxWidth().padding(22.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -137,7 +140,7 @@ fun MiruSyncScreen(
                                         Icon(Icons.Filled.Storage, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onPrimary.copy(alpha = .75f))
                                         Text("扫描文件", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimary.copy(alpha = .75f))
                                     }
-                                    Text(scan?.files?.size?.toString() ?: "—", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimary)
+                                    Text(scan?.fileCount?.toString() ?: "—", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimary)
                                 }
                             }
                         }
@@ -146,14 +149,14 @@ fun MiruSyncScreen(
                                 if (sources.isEmpty()) onPickSource()
                                 else onAction(MainAction.Scan)
                             },
-                            enabled = !scanning && !syncBusy,
+                            enabled = uiState.canEdit,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(16.dp),
                             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.onPrimary, contentColor = MaterialTheme.colorScheme.primary)
                         ) {
                             Icon(if (sources.isEmpty()) Icons.Filled.Add else Icons.Filled.Sync, contentDescription = null)
                             androidx.compose.foundation.layout.Spacer(Modifier.size(8.dp))
-                            Text(if (sources.isEmpty()) "添加备份文件夹" else if (scan == null) "扫描并预览" else "重新扫描", modifier = Modifier.padding(vertical = 5.dp), fontWeight = FontWeight.SemiBold)
+                            Text(if (sources.isEmpty()) "添加备份文件夹" else if (scan == null) "扫描文件夹" else "重新扫描", modifier = Modifier.padding(vertical = 5.dp), fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -172,13 +175,13 @@ fun MiruSyncScreen(
                                     Text(source.alias, fontWeight = FontWeight.SemiBold)
                                     Text(source.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                IconButton(onClick = { onAction(MainAction.RemoveSource(source.uri)) }) {
+                                IconButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.RemoveSource(source.uri)) }) {
                                     Icon(Icons.Filled.DeleteOutline, contentDescription = "移除 ${source.alias}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                             if (index != sources.lastIndex) HorizontalDivider()
                         }
-                        OutlinedButton(onClick = { onPickSource() }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                        OutlinedButton(enabled = uiState.canEdit, onClick = { onPickSource() }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                             Icon(Icons.Filled.Add, contentDescription = null)
                             androidx.compose.foundation.layout.Spacer(Modifier.size(8.dp))
                             Text("添加文件夹")
@@ -197,7 +200,7 @@ fun MiruSyncScreen(
                             Text(if (host.isBlank() || share.isBlank()) "尚未配置服务器" else "${host}:${port}  ·  $share / $remoteRoot", fontWeight = FontWeight.SemiBold)
                             Text(if (username.isBlank()) "连接凭据未设置" else "账号：$username", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        IconButton(onClick = { onAction(MainAction.ShowServerDialog) }) { Icon(Icons.Filled.Settings, contentDescription = "编辑连接设置") }
+                        IconButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.ShowServerDialog) }) { Icon(Icons.Filled.Settings, contentDescription = "编辑连接设置") }
                     }
                 }
             }
@@ -208,7 +211,7 @@ fun MiruSyncScreen(
                             Text("正在读取来源", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSecondaryContainer)
                             Text(scanProgress, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
                         }
-                        TextButton(onClick = { onAction(MainAction.CancelScan) }) { Text("取消") }
+                        TextButton(onClick = { onAction(MainAction.CancelOperation) }) { Text("取消") }
                     }
                 }
             }
@@ -220,7 +223,7 @@ fun MiruSyncScreen(
                                 Text(if (syncBusy) "同步正在进行" else "最近状态", fontWeight = FontWeight.SemiBold)
                                 Text(status, style = MaterialTheme.typography.bodySmall)
                             }
-                            if (syncBusy) TextButton(onClick = { onAction(MainAction.CancelSync) }) { Text("取消") }
+                            if (syncBusy) TextButton(onClick = { onAction(MainAction.CancelOperation) }) { Text("取消") }
                         }
                     }
                 }
@@ -231,21 +234,20 @@ fun MiruSyncScreen(
                     Card(shape = RoundedCornerShape(22.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
                         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Metric("已发现文件", result.files.size.toString())
+                                Metric("已发现文件", result.fileCount.toString())
                                 Metric("遍历目录", result.visitedDirectories.toString())
                                 Metric("扫描结果", if (result.complete) "完整" else "需检查")
                             }
-                            val knownBytes = result.files.mapNotNull { it.size }.sum()
-                            val unknownSizes = result.files.count { it.size == null }
+                            val knownBytes = result.knownBytes
+                            val unknownSizes = result.unknownSizes
+                            if (result.complete && uiState.editor == null) PasswordField(password, uiState.canEdit, onAction)
                             Text("扫描只读取 Android 设备源文件。远端差异需要先预览，确认后才会执行。", style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(enabled = !syncBusy && share.isNotBlank() && host.isNotBlank(), modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
-                                    if (password.isBlank()) { onAction(MainAction.ShowMessage("请输入服务器密码后再预览远端差异")); return@OutlinedButton }
-                                    onAction(MainAction.Preview(connectionInput(host, port, share, username, domain, password, remoteRoot)))
+                                OutlinedButton(enabled = uiState.canEdit && result.complete && share.isNotBlank() && host.isNotBlank(), modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
+                                    onAction(MainAction.Preview)
                                 }) { Text("远端差异预览") }
-                                Button(enabled = !syncBusy && preview != null, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
-                                    if (password.isBlank()) onAction(MainAction.ShowMessage("请输入服务器密码后再执行同步"))
-                                    else onAction(MainAction.Execute(connectionInput(host, port, share, username, domain, password, remoteRoot)))
+                                Button(enabled = uiState.canEdit && preview != null, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
+                                    onAction(MainAction.Execute)
                                 }) { Text("查看并执行") }
                             }
                             syncStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -254,23 +256,29 @@ fun MiruSyncScreen(
                                 Text("计划操作：${operations.size} 项", fontWeight = FontWeight.SemiBold)
                                 preview.let { plan ->
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Metric("移入回收站", plan.quarantineCount.toString())
+                                        Metric("移入回收站", "${plan.quarantineCount} 个文件")
                                         Metric("其他操作", (operations.size - plan.quarantineCount).coerceAtLeast(0).toString())
                                         Metric("额外确认", if (plan.requiresBulkDeleteConfirmation) "需要" else "无需")
                                     }
+                                    Text("本次移入回收站达到 ${plan.bulkDeleteThreshold} 个文件时需再次确认。", style = MaterialTheme.typography.bodySmall)
                                 }
-                                operations.take(12).forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
-                                if (operations.size > 12) Text("还有 ${operations.size - 12} 项", style = MaterialTheme.typography.bodySmall)
+                                Text("完整操作列表见下方", style = MaterialTheme.typography.bodySmall)
                             }
                             Text("已知总大小：${formatBytes(knownBytes)} · 大小未知：$unknownSizes 个文件", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (result.errors.isNotEmpty()) result.errors.take(4).forEach { Text("• $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                            if (result.files.isNotEmpty()) {
+                            if (result.sample.isNotEmpty()) {
                                 HorizontalDivider()
-                                result.files.take(8).forEach { file -> Text("${file.relativePath}  ·  ${file.size?.let(::formatBytes) ?: "大小未知"}", style = MaterialTheme.typography.bodySmall) }
-                                if (result.files.size > 8) Text("还有 ${result.files.size - 8} 个文件", style = MaterialTheme.typography.bodySmall)
+                                result.sample.forEach { file -> Text("${file.relativePath}  ·  ${file.size?.let(::formatBytes) ?: "大小未知"}", style = MaterialTheme.typography.bodySmall) }
+                                if (result.fileCount > result.sample.size) Text("还有 ${result.fileCount - result.sample.size} 个文件", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
+                }
+            }
+            previewOperations?.let { operations ->
+                items(operations.size) { index ->
+                    val operation = operations[index]
+                    Text("${operation.action} · ${operation.relativePath} · ${operation.reason}", style = MaterialTheme.typography.bodySmall)
                 }
             }
             lastRun?.let { run ->
@@ -303,11 +311,11 @@ fun MiruSyncScreen(
         }
     }
 
-    if (showServer) AlertDialog(
+    uiState.editor?.let { draft -> AlertDialog(
         onDismissRequest = { onAction(MainAction.DismissServerDialog) },
         title = { Text("服务器连接") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = draft.taskName, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(taskName = it))) }, label = { Text("任务名称") }, singleLine = true)
                 OutlinedTextField(value = draft.host, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(host = it))) }, label = { Text("主机名或 IP") }, singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -317,24 +325,26 @@ fun MiruSyncScreen(
                 OutlinedTextField(value = draft.remoteRoot, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(remoteRoot = it.trim('/').replace('\\', '/')))) }, label = { Text("任务专属目标目录") }, singleLine = true)
                 OutlinedTextField(value = draft.username, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(username = it))) }, label = { Text("账号") }, singleLine = true)
                 OutlinedTextField(value = draft.domain, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(domain = it))) }, label = { Text("域（可选）") }, singleLine = true)
-                OutlinedTextField(value = draft.password, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(password = it))) }, label = { Text("密码（仅本次运行内存保留）") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                PasswordField(password, uiState.idle, onAction)
                 Text("连接测试仅认证并读取目标目录，不会写入远端。密码只用于本次连接。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 connectionStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (it.startsWith("连接成功")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = { Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(enabled = !connectionChecking, onClick = {
+            TextButton(enabled = uiState.idle, onClick = {
                 onAction(MainAction.TestConnection)
             }) { Text(if (connectionChecking) "测试中…" else "测试连接") }
-            Button(onClick = { onAction(MainAction.SaveDraft) }) { Text("保存") }
+            Button(enabled = uiState.idle, onClick = { onAction(MainAction.SaveDraft) }) { Text("保存") }
         } },
-        dismissButton = { TextButton(onClick = { onAction(MainAction.DismissServerDialog) }) { Text("取消") } }
-    )
+        dismissButton = { TextButton(enabled = uiState.idle, onClick = { onAction(MainAction.DismissServerDialog) }) { Text("取消") } }
+    ) }
     if (confirmDeletes) AlertDialog(
         onDismissRequest = { onAction(MainAction.DismissExecutionConfirmation) },
         title = { Text(if (confirmBulkDeletes) "确认大量移入回收站" else "确认执行同步") },
         text = { Text(when {
-            preview?.requiresBulkDeleteConfirmation == true && !confirmBulkDeletes -> "本次计划将移入回收站 ${preview.quarantineCount} 个文件，达到大量删除保护阈值。继续后还需再次确认。"
+            preview?.requiresBulkDeleteConfirmation == true ->
+                "计划将 ${preview.quarantineCount} 个文件移入回收站，已达到本次确认阈值（${preview.bulkDeleteThreshold} 个文件）。" +
+                    if (confirmBulkDeletes) "确认执行此计划？" else "继续后还需再次确认。"
             preview?.targetWillBeCreated == true -> "任务目标目录当前不存在。执行时会在此 SMB 共享内创建目录：$remoteRoot，并按预览计划上传。"
             else -> "将按预览计划上传文件。计划中的本地删除项会移动到服务器任务回收站；远端其他文件不会删除。"
         }) },
@@ -367,8 +377,16 @@ fun MiruSyncScreen(
     }
 }
 
-private fun connectionInput(host: String, port: String, share: String, username: String, domain: String, password: String, root: String) =
-    ConnectionInput(host, port, share, username, domain, password, root)
+@Composable
+private fun PasswordField(password: String, enabled: Boolean, onAction: (MainAction) -> Unit) {
+    OutlinedTextField(
+        value = password, enabled = enabled, singleLine = true,
+        onValueChange = { onAction(MainAction.UpdatePassword(it)) },
+        label = { Text("服务器密码（每次连接后清空）") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        visualTransformation = PasswordVisualTransformation()
+    )
+}
 
 private fun formatBytes(value: Long): String = when {
     value < 1024 -> "$value B"
