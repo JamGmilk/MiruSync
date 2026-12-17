@@ -190,6 +190,7 @@ internal class SmbRemoteStorage(private val config: SmbConfig, private val share
                 requireRegular(file)
                 if (hash(file) != expectedSha256) stop(SmbResult.Category.CONFLICT, "远端内容与备份记录不符，已保留文件")
                 withParents(share, trash, create = true, existingPrefix = config.root.toSmbPath()) {
+                    openIfPresent(share, trash)?.use { stop(SmbResult.Category.CONFLICT, "回收路径已占用，已保留原件") }
                     if (!stillSafe()) stop(SmbResult.Category.PLAN_CHANGED, "本地缺失证据或授权已变化，请重新扫描预览")
                     currentCoroutineContext().ensureActive()
                     beforeMove()
@@ -228,19 +229,17 @@ internal class SmbRemoteStorage(private val config: SmbConfig, private val share
             }
         }
 
-    private suspend fun present(share: DiskShare, path: String): Boolean = try {
-        withParents(share, path, create = false) { openIfPresent(share, path)?.use { true } ?: false }
-    } catch (e: SMBApiException) {
-        if (e.isMissing()) false else throw e
-    }
+    private suspend fun present(share: DiskShare, path: String): Boolean =
+        observeFile(share, path) { true } ?: false
 
-    private suspend fun observedHash(share: DiskShare, path: String): String? = try {
-        withParents(share, path, create = false) {
-            openIfPresent(share, path)?.use { requireRegular(it); hash(it) }
+    private suspend fun observedHash(share: DiskShare, path: String): String? =
+        observeFile(share, path) { requireRegular(it); hash(it) }
+
+    // A missing status during verification or close is not evidence of an absent destination.
+    private suspend fun <T : Any> observeFile(share: DiskShare, path: String, read: suspend (File) -> T): T? =
+        withParents(share, path, create = false, missingParent = { null }) {
+            openIfPresent(share, path)?.use { read(it) }
         }
-    } catch (e: SMBApiException) {
-        if (e.isMissing()) null else throw e
-    }
 
     private fun openIfPresent(share: DiskShare, path: String): File? = try {
         share.openFile(path, EnumSet.of(AccessMask.GENERIC_READ), EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
@@ -283,7 +282,8 @@ internal class SmbRemoteStorage(private val config: SmbConfig, private val share
 
     /** Keep each ancestor open without FILE_SHARE_DELETE until the operation completes. */
     private suspend fun <T> withParents(
-        share: DiskShare, path: String, create: Boolean, existingPrefix: String = "", block: suspend () -> T
+        share: DiskShare, path: String, create: Boolean, existingPrefix: String = "",
+        missingParent: (() -> T)? = null, block: suspend () -> T
     ): T {
         val parts = path.split('\\').dropLast(1)
         val existingCount = if (existingPrefix.isEmpty()) 0 else existingPrefix.split('\\').size
@@ -291,11 +291,16 @@ internal class SmbRemoteStorage(private val config: SmbConfig, private val share
             if (index == parts.size) return block()
             currentCoroutineContext().ensureActive()
             val next = if (parent.isEmpty()) parts[index] else "$parent\\${parts[index]}"
-            val dir = share.openDirectory(next, EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES),
-                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_DIRECTORY),
-                EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
-                if (create && index >= existingCount) SMB2CreateDisposition.FILE_OPEN_IF else SMB2CreateDisposition.FILE_OPEN,
-                EnumSet.of(SMB2CreateOptions.FILE_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
+            val dir = try {
+                share.openDirectory(next, EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_DIRECTORY),
+                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
+                    if (create && index >= existingCount) SMB2CreateDisposition.FILE_OPEN_IF else SMB2CreateDisposition.FILE_OPEN,
+                    EnumSet.of(SMB2CreateOptions.FILE_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
+            } catch (e: SMBApiException) {
+                if (!create && missingParent != null && e.isMissing()) return missingParent()
+                throw e
+            }
             dir.use {
                 requireSafeDirectory(it)
                 return hold(index + 1, next)

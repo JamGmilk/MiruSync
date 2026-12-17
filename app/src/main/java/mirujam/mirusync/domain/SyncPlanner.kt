@@ -113,18 +113,21 @@ object SyncPlanner {
             if (!remoteKeys.add(key) || (entry.directory && key in localFileKeys) ||
                 (!entry.directory && key in localDirectoryKeys)) conflictKeys += key
             remotePaths += path
-            if (!entry.directory) remoteByPath[path] = entry
+            if (entry.directory) remoteDirectoryKeys += key else remoteByPath[path] = entry
         }
         for (path in remoteByPath.keys) {
             val key = pathKey(path)
+            if (key in remoteDirectoryKeys) conflictKeys += key
+        }
+        for (key in localFileKeys) {
             if (key in remoteDirectoryKeys) conflictKeys += key
         }
         val records = HashMap<String, SyncedRecord>()
         for (record in previousRecords) {
             val path = normalize(record.relativePath) ?: continue
             val key = pathKey(path)
-            if (records.putIfAbsent(path, record) != null ||
-                (key in localFileKeys && prefixes[key] != path)) conflictKeys += key
+            if (records.putIfAbsent(path, record) != null || key in remoteDirectoryKeys ||
+                ((key in localFileKeys || key in remoteKeys) && prefixes[key] != path)) conflictKeys += key
         }
 
         fun conflicts(path: String): Boolean {
