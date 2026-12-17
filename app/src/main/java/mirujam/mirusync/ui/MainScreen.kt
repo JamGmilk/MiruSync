@@ -27,6 +27,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -250,7 +251,11 @@ fun MiruSyncScreen(
                             val knownBytes = result.knownBytes
                             val unknownSizes = result.unknownSizes
                             val canPreview = result.complete || result.partialUploadAvailable
-                            if (canPreview && uiState.editor == null) PasswordField(password, uiState.canEdit, onAction)
+                            if (canPreview && uiState.editor == null) {
+                                if (uiState.useSavedPassword) Text("🔒 已记住密码（本设备加密保存，留空即可连接）", style = MaterialTheme.typography.bodySmall)
+                                PasswordField(password, uiState.canEdit, onAction,
+                                    if (uiState.useSavedPassword) "输入密码可临时覆盖已保存密码" else "服务器密码")
+                            }
                             Text("扫描只读取 Android 设备源文件。连接 SMB 时可能需要局域网权限，预览并确认后才会写入。", style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedButton(enabled = uiState.canEdit && canPreview && share.isNotBlank() && host.isNotBlank(), modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp), onClick = {
@@ -395,11 +400,11 @@ private fun SourceDialog(state: MainUiState, onAction: (MainAction) -> Unit) {
 }
 
 @Composable
-private fun PasswordField(password: String, enabled: Boolean, onAction: (MainAction) -> Unit) {
+private fun PasswordField(password: String, enabled: Boolean, onAction: (MainAction) -> Unit, label: String = "服务器密码") {
     OutlinedTextField(
         value = password, enabled = enabled, singleLine = true,
         onValueChange = { onAction(MainAction.UpdatePassword(it)) },
-        label = { Text("服务器密码（每次连接后清空）") },
+        label = { Text(label) },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         visualTransformation = PasswordVisualTransformation()
     )
@@ -430,13 +435,30 @@ private fun ServerEditorDialog(uiState: MainUiState, onAction: (MainAction) -> U
                 OutlinedTextField(enabled = enabled, value = draft.remoteRoot, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(remoteRoot = it.replace('\\', '/')))) }, label = { Text("任务专属目标目录") }, singleLine = true)
                 OutlinedTextField(enabled = enabled, value = draft.username, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(username = it))) }, label = { Text("账号") }, singleLine = true)
                 OutlinedTextField(enabled = enabled, value = draft.domain, onValueChange = { onAction(MainAction.UpdateDraft(draft.copy(domain = it))) }, label = { Text("域（可选）") }, singleLine = true)
-                PasswordField(uiState.password, enabled, onAction)
+                PasswordField(uiState.password, enabled, onAction,
+                    if (uiState.rememberPassword && draft.sameAccount(uiState.settings) && uiState.settings.hasSavedPassword) "输入新密码以更新（留空保留已保存密码）" else "服务器密码")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = uiState.rememberPassword,
+                        enabled = enabled,
+                        onCheckedChange = { onAction(MainAction.RememberPassword(it)) }
+                    )
+                    Column {
+                        Text("记住密码")
+                        Text("使用 Android Keystore 加密保存在此设备。取消勾选并保存可删除密码。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (uiState.rememberPassword && uiState.settings.hasSavedPassword && !draft.sameAccount(uiState.settings)) {
+                    Text("服务器地址、端口、账号或域已更改；请输入新密码后保存，旧密码不会用于新配置。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
                 if (draft.host != uiState.settings.host || draft.port != uiState.settings.port || draft.share != uiState.settings.share || draft.remoteRoot != uiState.settings.remoteRoot) {
                     val old = uiState.settings
                     if (old.host.isNotBlank()) Text("原目标：${old.host}:${old.port} · ${old.share}/${old.remoteRoot}")
                     Text("新目标：${draft.host}:${draft.port} · ${draft.share}/${draft.remoteRoot}。保存后需重新扫描和预览。")
                 }
-                Text("连接 SMB 可能需要局域网权限。测试仅认证、读取目录并核对未完成操作，不写远端。密码只用于本次连接。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("连接 SMB 可能需要局域网权限。测试仅认证、读取目录并核对未完成操作，不写远端。未保存的密码在操作后清空。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 uiState.connectionStatus?.let { Text(it.message, style = MaterialTheme.typography.bodySmall, color = if (it.succeeded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
             }
         },

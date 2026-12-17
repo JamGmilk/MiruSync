@@ -16,6 +16,8 @@ import kotlinx.coroutines.withContext
 import mirujam.mirusync.data.BackupDatabase
 import mirujam.mirusync.data.ScanStore
 import mirujam.mirusync.data.SourceScanner
+import mirujam.mirusync.data.remote.SmbConfig
+import mirujam.mirusync.data.remote.SmbResult
 import mirujam.mirusync.data.remote.SyncExecutor
 import mirujam.mirusync.domain.SyncRepository
 import mirujam.mirusync.domain.model.FailureCategory
@@ -47,11 +49,54 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
         configMutex.withLock { settings.loadServerSettings() }
     }
 
-    override suspend fun saveServerSettings(settings: ServerSettings): Unit = withContext(Dispatchers.IO) {
-        configMutex.withLock {
-            configRevision++
-            pendingPreview = null
-            this@AndroidSyncRepository.settings.saveServerSettings(settings)
+    override suspend fun saveServerSettings(settings: ServerSettings, rememberPassword: Boolean, newPassword: CharArray?) {
+        try {
+            withContext(Dispatchers.IO) {
+                configMutex.withLock {
+                    val previous = this@AndroidSyncRepository.settings.loadServerSettings()
+                    val encrypted = when {
+                        !rememberPassword -> null
+                        newPassword != null && newPassword.isNotEmpty() -> PasswordCipher.encrypt(settings, newPassword)
+                        settings.sameAccount(previous) -> this@AndroidSyncRepository.settings.loadEncryptedPassword()
+                            ?: error("已保存的密码不存在，请重新输入")
+                        else -> error("服务器账号已更改，请重新输入密码")
+                    }
+                    this@AndroidSyncRepository.settings.saveServerSettings(settings, encrypted)
+                    configRevision++
+                    pendingPreview = null
+                }
+            }
+        } finally {
+            newPassword?.fill('\u0000')
+        }
+    }
+
+    private fun passwordFor(connection: ServerConnection): CharArray {
+        if (connection.useSavedPassword) {
+            val saved = settings.loadServerSettings()
+            check(connection.matchesAccount(saved) && saved.hasSavedPassword) { "服务器账号已更改，请重新输入密码" }
+            val encrypted = settings.loadEncryptedPassword() ?: error("已保存的密码不存在，请重新输入")
+            return PasswordCipher.decrypt(saved, encrypted)
+        }
+        check(connection.password.isNotEmpty()) { "请先输入服务器密码" }
+        return connection.password.copyOf()
+    }
+
+    // Called on the I/O dispatcher under configMutex, after validating the operation's target.
+    private inline fun <T> withSmbConfig(connection: ServerConnection, block: (SmbConfig) -> SmbResult<T>): SmbResult<T> {
+        val password = try {
+            passwordFor(connection)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            val message = if (connection.useSavedPassword) "无法使用已保存的密码，请重新输入或在服务器配置中更新密码"
+                else "请先输入服务器密码"
+            return SmbResult.Failure(SmbResult.Category.AUTHENTICATION_OR_PERMISSION, message)
+        }
+        try {
+            return block(connection.toSmbConfig(password))
+        } finally {
+            password.fill('\u0000')
         }
     }
 
@@ -147,7 +192,6 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     }
 
     override suspend fun preview(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, mode: SyncMode): RepositoryResult<SyncPreviewResult> {
-        val config = connection.toSmbConfig()
         var issued: SyncPreviewResult? = null
         return try {
             withContext(Dispatchers.IO) {
@@ -156,13 +200,16 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
                     if (!matchesConfiguration(scan, taskKey, connection, mode) || !scanCoordinator.matchesPersisted(taskKey, scan, mode)) {
                         return@withLock staleScan()
                     }
-                    val result = executor.preview(config, scan, taskKey, mode)
+                    val result = withSmbConfig(connection) { executor.preview(it, scan, taskKey, mode) }
                     currentCoroutineContext().ensureActive()
                     if (!matchesConfiguration(scan, taskKey, connection, mode)) return@withLock staleScan()
-                    result.map {
-                        issued = it
-                        pendingPreview = it
-                        it
+                    when (result) {
+                        is SmbResult.Success -> {
+                            issued = result.value
+                            pendingPreview = result.value
+                            RepositoryResult.Success(result.value)
+                        }
+                        is SmbResult.Failure -> result.toRepositoryResult()
                     }
                 }
             }
@@ -170,51 +217,46 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
             issued?.let { withContext(NonCancellable) { discardPreview(it) } }
             throw cancelled
         } finally {
-            config.password.fill('\u0000')
             connection.password.fill('\u0000')
         }
     }
 
     override suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: SyncPreviewResult, approveBulkDeletes: Boolean, onProgress: (SyncProgress) -> Unit): RepositoryResult<SyncExecutionResult> {
         return executionGate.tryExecute(connection.password) {
-            val config = connection.toSmbConfig()
-            try {
-                withContext(Dispatchers.IO) {
-                    // Keep the mapping fixed from the final identity check through the last write.
-                    configMutex.withLock {
-                        val preview = pendingPreview
-                        pendingPreview = null
-                        val mode = expectedPlan.mode
-                        if (expectedPlan !== preview || !matchesConfiguration(scan, taskKey, connection, mode) ||
-                            expectedPlan.scanIds != scan.scanIds || !scanCoordinator.matchesPersisted(taskKey, scan, mode)
-                        ) return@withLock staleScan()
-                        if (expectedPlan.requiresBulkDeleteConfirmation && !approveBulkDeletes) {
-                            return@withLock RepositoryResult.Failure(FailureCategory.PLAN_CHANGED, "删除数量达到保护阈值，请重新预览并确认")
-                        }
-                        suspend fun refresh(): SyncSnapshot? {
-                            if (!matchesConfiguration(scan, taskKey, connection, mode)) return null
-                            val fresh = scanLocked(taskKey, onProgress)
-                            return fresh.takeIf { scan.sameContents(it) && matchesConfiguration(it, taskKey, connection, mode) &&
-                                scanCoordinator.matchesPersisted(taskKey, it, mode) }
-                        }
-                        val needsRefresh = mode == SyncMode.PARTIAL_UPLOAD || expectedPlan.quarantineCount > 0
-                        val active = if (needsRefresh) refresh() ?: return@withLock staleScan() else scan
-                        currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.IO) {
+                // Keep the mapping fixed from the final identity check through the last write.
+                configMutex.withLock {
+                    val preview = pendingPreview
+                    pendingPreview = null
+                    val mode = expectedPlan.mode
+                    if (expectedPlan !== preview || !matchesConfiguration(scan, taskKey, connection, mode) ||
+                        expectedPlan.scanIds != scan.scanIds || !scanCoordinator.matchesPersisted(taskKey, scan, mode)
+                    ) return@withLock staleScan()
+                    if (expectedPlan.requiresBulkDeleteConfirmation && !approveBulkDeletes) {
+                        return@withLock RepositoryResult.Failure(FailureCategory.PLAN_CHANGED, "删除数量达到保护阈值，请重新预览并确认")
+                    }
+                    suspend fun refresh(): SyncSnapshot? {
+                        if (!matchesConfiguration(scan, taskKey, connection, mode)) return null
+                        val fresh = scanLocked(taskKey, onProgress)
+                        return fresh.takeIf { scan.sameContents(it) && matchesConfiguration(it, taskKey, connection, mode) &&
+                            scanCoordinator.matchesPersisted(taskKey, it, mode) }
+                    }
+                    val needsRefresh = mode == SyncMode.PARTIAL_UPLOAD || expectedPlan.quarantineCount > 0
+                    val active = if (needsRefresh) refresh() ?: return@withLock staleScan() else scan
+                    currentCoroutineContext().ensureActive()
+                    withSmbConfig(connection) { config ->
                         executor.execute(config, active, taskKey, expectedPlan.copy(scanIds = active.scanIds), approveBulkDeletes,
                             onProgress = onProgress,
                             canWrite = { matchesConfiguration(active, taskKey, connection, mode) },
                             refreshQuarantine = { if (mode == SyncMode.MIRROR) refresh() else null }
-                        ).toRepositoryResult()
-                    }
+                        )
+                    }.toRepositoryResult()
                 }
-            } finally {
-                config.password.fill('\u0000')
             }
         }
     }
 
     override suspend fun testConnection(connection: ServerConnection): RepositoryResult<String> {
-        val config = connection.toSmbConfig()
         return try {
             withContext(Dispatchers.IO) {
                 configMutex.withLock {
@@ -225,11 +267,12 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
                     val sameTarget = saved.host == connection.host && saved.port == connection.port &&
                         saved.share == connection.share && saved.remoteRoot == connection.remoteRoot &&
                         saved.username == connection.username && saved.domain == connection.domain
-                    executor.testConnection(config, saved.key().takeIf { sameTarget }).toRepositoryResult()
+                    withSmbConfig(connection) { config ->
+                        executor.testConnection(config, saved.key().takeIf { sameTarget })
+                    }.toRepositoryResult()
                 }
             }
         } finally {
-            config.password.fill('\u0000')
             connection.password.fill('\u0000')
         }
     }

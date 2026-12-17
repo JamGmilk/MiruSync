@@ -51,7 +51,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                 mutable.update { it.copy(confirmation = Confirmation.NONE, password = "", connectionStatus = null, syncStatus = null) }
             }
             action is MainAction.NetworkPermissionResult -> {
-                val text = if (action.granted) "已授权局域网访问。请重新输入密码并手动测试或预览，不会自动同步。"
+                val text = if (action.granted) "已授权局域网访问。请手动测试或预览，不会自动同步。"
                     else "未获得局域网访问权限，未连接服务器。可在系统应用权限设置中允许访问附近设备后重试。"
                 mutable.update { it.copy(message = text) }
             }
@@ -89,15 +89,26 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
 
     private fun handleEditor(action: MainAction, draft: ServerSettings, password: String) {
         when (action) {
-            is MainAction.UpdateDraft -> mutable.update { it.copy(editor = action.draft, connectionStatus = null) }
+            is MainAction.UpdateDraft -> mutable.update {
+                val accountChanged = it.editor?.sameAccount(action.draft) == false
+                it.copy(editor = action.draft, password = if (accountChanged) "" else it.password,
+                    rememberPassword = if (accountChanged) false else it.rememberPassword, connectionStatus = null)
+            }
             is MainAction.UpdatePassword -> mutable.update { it.copy(password = action.password, connectionStatus = null) }
-            MainAction.DismissServerDialog -> mutable.update { it.copy(editor = null, password = "", connectionStatus = null) }
+            is MainAction.RememberPassword -> mutable.update { it.copy(rememberPassword = action.checked, connectionStatus = null) }
+            MainAction.DismissServerDialog -> mutable.update {
+                it.copy(editor = null, password = "", rememberPassword = it.settings.hasSavedPassword, connectionStatus = null)
+            }
             MainAction.SaveDraft -> {
                 val target = draft.copy(host = draft.host.trim(), port = draft.port.ifBlank { "445" }, share = draft.share.trim())
-                if (validTarget(target.host, target.port.toIntOrNull() ?: 0, target.share, target.remoteRoot)) save(target)
+                if (validTarget(target.host, target.port.toIntOrNull() ?: 0, target.share, target.remoteRoot)) {
+                    save(target)
+                }
                 else mutable.update { it.copy(message = "请填写有效主机、端口和共享名，并指定非保留的相对目标目录") }
             }
-            MainAction.TestConnection -> if (hasPassword(password)) test(draft, password)
+            MainAction.TestConnection -> if (hasPassword(password, state.value.settings.hasSavedPassword && draft.sameAccount(state.value.settings))) {
+                test(draft, password, useSaved = password.isEmpty() && state.value.settings.hasSavedPassword && draft.sameAccount(state.value.settings))
+            }
             else -> Unit
         }
     }
@@ -135,7 +146,9 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         when (action) {
             is MainAction.ShowOperations -> current.history?.recent?.singleOrNull { it.id == action.runId }?.let { showLog(it, 0) }
             MainAction.RemoveTask -> mutable.update { it.copy(confirmation = Confirmation.REMOVE_TASK, password = "") }
-            MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
+            MainAction.ShowServerDialog -> mutable.update {
+                it.copy(editor = it.settings, password = "", rememberPassword = it.settings.hasSavedPassword)
+            }
             is MainAction.UpdatePassword -> if (current.scan?.let { it.complete || it.partialUploadAvailable } == true) {
                 mutable.update { it.copy(password = action.password) }
             }
@@ -145,12 +158,12 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                 state.copy(removing = state.sources.singleOrNull { it.sourceId == action.sourceId })
             }
             MainAction.Scan -> if (current.sources.isNotEmpty()) scan()
-            MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current.password)) preview(current, SyncMode.MIRROR)
-            MainAction.PreviewPartialUpload -> if (current.scan?.partialUploadAvailable == true && hasPassword(current.password)) {
+            MainAction.Preview -> if (current.scan?.complete == true && hasPassword(current.password, current.useSavedPassword)) preview(current, SyncMode.MIRROR)
+            MainAction.PreviewPartialUpload -> if (current.scan?.partialUploadAvailable == true && hasPassword(current.password, current.useSavedPassword)) {
                 preview(current, SyncMode.PARTIAL_UPLOAD)
             }
             MainAction.Execute -> preparedPreview?.let { prepared ->
-                if (hasPassword(current.password)) {
+                if (hasPassword(current.password, current.useSavedPassword)) {
                     val confirmation = if (prepared.plan.mode == SyncMode.PARTIAL_UPLOAD) Confirmation.PARTIAL_UPLOAD else Confirmation.EXECUTION
                     mutable.update { it.copy(confirmation = confirmation) }
                 }
@@ -192,13 +205,24 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         mutable.update { it.copy(settings = settings, sources = sources, history = history) }
     }
 
-    private fun save(settings: ServerSettings) = run(Operation.SAVING, "保存服务器设置失败，请检查存储并重启应用") {
-        clearPreparedSync()
-        repository.saveServerSettings(settings)
-        mutable.update {
-            it.copy(settings = settings, editor = null, syncStatus = null, connectionStatus = null, history = null)
+    private fun save(settings: ServerSettings) {
+        val current = state.value
+        val remember = current.rememberPassword
+        val password = current.password
+        val savedCredentialCanBeKept = current.settings.hasSavedPassword && settings.sameAccount(current.settings)
+        if (remember && password.isBlank() && !savedCredentialCanBeKept) {
+            mutable.update { it.copy(message = "请输入密码后保存，或关闭“记住密码”") }
+            return
         }
-        refreshRun()
+        run(Operation.SAVING, "保存服务器设置失败，请检查存储并重启应用") {
+            clearPreparedSync()
+            repository.saveServerSettings(settings.copy(hasSavedPassword = remember), remember, password.takeIf { remember && it.isNotBlank() }?.toCharArray())
+            mutable.update {
+                it.copy(settings = settings.copy(hasSavedPassword = remember), editor = null, password = "", rememberPassword = remember,
+                    syncStatus = null, connectionStatus = null, history = null)
+            }
+            refreshRun()
+        }
     }
 
     private fun picked(action: MainAction.SourcePicked, current: MainUiState) {
@@ -277,15 +301,15 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         if (discarded != null) viewModelScope.launch { repository.discardPreview(discarded) }
     }
 
-    private fun hasPassword(password: String): Boolean {
-        if (password.isNotBlank()) return true
+    private fun hasPassword(password: String, savedAvailable: Boolean): Boolean {
+        if (password.isNotEmpty() || savedAvailable) return true
         mutable.update { it.copy(message = "请先输入服务器密码") }
         return false
     }
 
-    private fun test(settings: ServerSettings, password: String) = run(Operation.TESTING, "测试连接失败") {
+    private fun test(settings: ServerSettings, password: String, useSaved: Boolean = false) = run(Operation.TESTING, "测试连接失败") {
         mutable.update { it.copy(connectionStatus = null) }
-        settings.connect(password) { connection ->
+        settings.connect(password, useSaved) { connection ->
             val status = when (val result = repository.testConnection(connection)) {
                 is RepositoryResult.Success -> ConnectionStatus(result.value, succeeded = true)
                 is RepositoryResult.Failure -> ConnectionStatus(result.message, succeeded = false)
@@ -301,7 +325,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         mutable.update { it.copy(preview = null) }
         run(Operation.PREVIEWING, "读取远端清单失败，请重试") {
             mutable.update { it.copy(syncStatus = "正在读取远端清单…") }
-            current.settings.connect(current.password) { connection ->
+            current.settings.connect(current.password, current.useSavedPassword) { connection ->
                 val result = repository.preview(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot), mode)
                 when (result) {
                     is RepositoryResult.Success -> {
@@ -333,7 +357,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
             it.copy(confirmation = Confirmation.NONE, syncStatus = "正在启动同步…")
         }
         run(Operation.EXECUTING, "同步失败，请重新扫描") {
-            current.settings.connect(current.password) { connection ->
+            current.settings.connect(current.password, current.useSavedPassword) { connection ->
                 val result = repository.execute(connection, scan, taskKey(current.settings.host, current.settings.port, current.settings.share, current.settings.remoteRoot), plan, approved) { status ->
                     mutable.update { it.copy(syncStatus = status.displayText()) }
                 }
@@ -384,8 +408,8 @@ private fun SyncPreviewResult.toUiState() = SyncPreviewUiState(
     skippedSources = skippedSources
 )
 
-private suspend fun ServerSettings.connect(password: String, block: suspend (ServerConnection) -> Unit) {
-    val connection = ServerConnection(host, port, share, username, domain, password.toCharArray(), remoteRoot)
+private suspend fun ServerSettings.connect(password: String, useSaved: Boolean = false, block: suspend (ServerConnection) -> Unit) {
+    val connection = ServerConnection(host, port, share, username, domain, password.toCharArray(), remoteRoot, useSaved)
     try { block(connection) } finally { connection.password.fill('\u0000') }
 }
 

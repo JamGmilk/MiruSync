@@ -53,6 +53,7 @@ data class MainUiState(
     val settings: ServerSettings = ServerSettings(),
     val editor: ServerSettings? = null,
     val password: String = "",
+    val rememberPassword: Boolean = false,
     val sources: List<SourceRoot> = emptyList(),
     val sourceDraft: SourceDraft? = null,
     val removing: SourceRoot? = null,
@@ -67,6 +68,9 @@ data class MainUiState(
     val message: String? = null,
     val connectionStatus: ConnectionStatus? = null
 ) {
+    val canReusePassword get() = settings.hasSavedPassword &&
+        (editor == null || (rememberPassword && settings.sameAccount(editor)))
+    val useSavedPassword get() = password.isEmpty() && canReusePassword
     val idle get() = operation == Operation.IDLE
     val canEdit get() = idle && operationLog == null && confirmation == Confirmation.NONE && editor == null && sourceDraft == null && removing == null
     val syncBusy get() = operation == Operation.PREVIEWING || operation == Operation.EXECUTING
@@ -77,6 +81,7 @@ data class MainUiState(
 sealed interface MainAction {
     data class UpdateDraft(val draft: ServerSettings) : MainAction
     class UpdatePassword(val password: String) : MainAction
+    data class RememberPassword(val checked: Boolean) : MainAction
     data object SaveDraft : MainAction
     data object ShowServerDialog : MainAction
     data object DismissServerDialog : MainAction

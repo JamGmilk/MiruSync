@@ -59,8 +59,13 @@ data class ServerSettings(
     val share: String = "",
     val remoteRoot: String = "AndroidDevice",
     val username: String = "",
-    val domain: String = ""
-)
+    val domain: String = "",
+    val hasSavedPassword: Boolean = false
+) {
+    fun sameAccount(other: ServerSettings): Boolean = host.trim() == other.host.trim() &&
+        (port.ifBlank { "445" }) == (other.port.ifBlank { "445" }) &&
+        username == other.username && domain == other.domain
+}
 
 data class ServerConnection(
     val host: String,
@@ -69,5 +74,8 @@ data class ServerConnection(
     val username: String,
     val domain: String,
     val password: CharArray,
-    val remoteRoot: String
-)
+    val remoteRoot: String,
+    val useSavedPassword: Boolean = false
+) {
+    override fun toString() = "ServerConnection(useSavedPassword=$useSavedPassword)"
+}

@@ -15,7 +15,7 @@ import mirujam.mirusync.domain.model.SyncSnapshot
 /** App-facing port for task settings, source scanning, and remote synchronization. */
 interface SyncRepository {
     suspend fun loadServerSettings(): ServerSettings
-    suspend fun saveServerSettings(settings: ServerSettings)
+    suspend fun saveServerSettings(settings: ServerSettings, rememberPassword: Boolean, newPassword: CharArray?)
     suspend fun removeTask(expected: ServerSettings, sources: List<SourceRoot>): Boolean
     suspend fun sources(): List<SourceRoot>
     suspend fun addSource(uri: String, alias: String, reauthorizeId: String?): RepositoryResult<List<SourceRoot>>

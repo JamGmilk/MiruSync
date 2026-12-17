@@ -6,7 +6,7 @@ import java.util.UUID
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
 
-/** Owns the SharedPreferences schema for non-secret task and source settings. */
+/** Owns the SharedPreferences schema for task and source settings and the encrypted credential. */
 internal class LocalSettingsDataSource(private val preferences: SharedPreferences) {
     // A failed commit can leave in-memory preferences ahead of disk. Block all settings use until restart.
     private var commitFailed = false
@@ -20,22 +20,28 @@ internal class LocalSettingsDataSource(private val preferences: SharedPreference
             share = preferences.getString("share", "") ?: "",
             remoteRoot = preferences.getString("remote_root", "AndroidDevice") ?: "AndroidDevice",
             username = preferences.getString("username", "") ?: "",
-            domain = preferences.getString("domain", "") ?: ""
+            domain = preferences.getString("domain", "") ?: "",
+            hasSavedPassword = preferences.getString(PASSWORD_KEY, null) != null
         )
     }
 
-    fun saveServerSettings(settings: ServerSettings) {
+    fun saveServerSettings(settings: ServerSettings, encryptedPassword: String?) {
         checkStorage()
-        persist(
-            preferences.edit()
-                .putString("task_name", settings.taskName)
-                .putString("host", settings.host)
-                .putString("port", settings.port.ifBlank { "445" })
-                .putString("share", settings.share)
-                .putString("remote_root", settings.remoteRoot)
-                .putString("username", settings.username)
-                .putString("domain", settings.domain)
-        )
+        val editor = preferences.edit()
+            .putString("task_name", settings.taskName)
+            .putString("host", settings.host)
+            .putString("port", settings.port.ifBlank { "445" })
+            .putString("share", settings.share)
+            .putString("remote_root", settings.remoteRoot)
+            .putString("username", settings.username)
+            .putString("domain", settings.domain)
+        if (encryptedPassword == null) editor.remove(PASSWORD_KEY) else editor.putString(PASSWORD_KEY, encryptedPassword)
+        persist(editor)
+    }
+
+    fun loadEncryptedPassword(): String? {
+        checkStorage()
+        return preferences.getString(PASSWORD_KEY, null)
     }
 
     fun removeTask() {
@@ -105,7 +111,8 @@ internal class LocalSettingsDataSource(private val preferences: SharedPreference
     }
 
     private companion object {
-        val TASK_KEYS = setOf("task_name", "host", "port", "share", "remote_root", "username", "domain", "source_uris")
+        const val PASSWORD_KEY = "encrypted_password_v1"
+        val TASK_KEYS = setOf("task_name", "host", "port", "share", "remote_root", "username", "domain", "source_uris", PASSWORD_KEY)
         val SOURCE_METADATA_PREFIXES = listOf("alias_", "label_", "source_id_")
     }
 }
