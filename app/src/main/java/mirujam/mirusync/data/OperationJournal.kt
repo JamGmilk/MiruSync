@@ -1,7 +1,13 @@
 package mirujam.mirusync.data
 
-import android.content.ContentValues
-import android.database.sqlite.SQLiteDatabase
+import androidx.room.ColumnInfo
+import androidx.room.Dao
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
 
 internal enum class OperationPhase { TEMP_UPLOAD, VERIFIED, PUBLISH_INTENT, MOVE_INTENT, COMMITTED, NOT_APPLIED }
 internal enum class RecoveryObservation(val allowsFreshPlan: Boolean) {
@@ -19,79 +25,102 @@ internal data class JournalOperation(
     val sha256: String? = null
 )
 
-/** Acknowledged renames and ownership changes share a local transaction. Intents survive its failure. */
+@Entity(
+    tableName = "file_operations",
+    primaryKeys = ["run_id", "path"],
+    foreignKeys = [ForeignKey(
+        entity = RunEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["run_id"]
+    )],
+    indices = [Index(name = "file_operations_task_phase", value = ["task_key", "phase"])]
+)
+internal data class FileOperationEntity(
+    @ColumnInfo(name = "run_id") val runId: String,
+    @ColumnInfo(name = "task_key") val taskKey: String,
+    @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "path") val path: String,
+    @ColumnInfo(name = "staging_path") val stagingPath: String,
+    @ColumnInfo(name = "phase") val phase: String,
+    @ColumnInfo(name = "sha256") val sha256: String?,
+    @ColumnInfo(name = "recovery_observation") val recoveryObservation: String? = null
+)
+
+@Dao
+internal interface OperationDao {
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    fun insert(operation: FileOperationEntity)
+
+    @Query("""UPDATE file_operations SET phase = :newPhase, sha256 = :sha256
+        WHERE run_id = :runId AND task_key = :taskKey AND source_id = :sourceId
+          AND path = :path AND phase = :expectedPhase""")
+    fun advance(
+        runId: String, taskKey: String, sourceId: String, path: String,
+        expectedPhase: String, newPhase: String, sha256: String?
+    ): Int
+
+    @Query("""UPDATE file_operations SET phase = :newPhase, recovery_observation = :observation
+        WHERE run_id = :runId AND task_key = :taskKey AND source_id = :sourceId
+          AND path = :path AND phase = :expectedPhase""")
+    fun noteRecovery(
+        runId: String, taskKey: String, sourceId: String, path: String,
+        expectedPhase: String, newPhase: String, observation: String
+    ): Int
+
+    @Query("""SELECT run_id, task_key, source_id, path, staging_path, phase, sha256, recovery_observation
+        FROM file_operations WHERE task_key = :taskKey
+          AND phase IN ('TEMP_UPLOAD','VERIFIED','PUBLISH_INTENT','MOVE_INTENT') ORDER BY rowid""")
+    fun pending(taskKey: String): List<FileOperationEntity>
+}
+
+/** Acknowledged renames and ownership changes share a local Room transaction. */
 internal class OperationJournal(private val database: BackupDatabase) {
+    private val dao: OperationDao get() = database.operationDao()
+
     fun begin(op: JournalOperation) {
         check(op.phase == OperationPhase.TEMP_UPLOAD || op.phase == OperationPhase.MOVE_INTENT)
-        database.writableDatabase.insertOrThrow("file_operations", null, ContentValues().apply {
-            put("run_id", op.runId)
-            put("task_key", op.taskKey)
-            put("source_id", op.sourceId)
-            put("path", op.path)
-            put("staging_path", op.stagingPath)
-            put("phase", op.phase.name)
-            put("sha256", op.sha256)
-        })
+        dao.insert(op.toEntity())
     }
 
     fun advance(op: JournalOperation, phase: OperationPhase, sha256: String? = op.sha256): JournalOperation {
-        update(database.writableDatabase, op, phase, sha256)
+        update(op, phase, sha256)
         return op.copy(phase = phase, sha256 = sha256)
     }
 
+    private fun update(op: JournalOperation, phase: OperationPhase, sha256: String?) {
+        check(dao.advance(
+            op.runId, op.taskKey, op.sourceId, op.path, op.phase.name, phase.name, sha256
+        ) == 1) { "Operation journal state changed" }
+    }
+
     fun commit(op: JournalOperation, size: Long? = null, modified: Long? = null) {
-        val db = database.writableDatabase
-        db.beginTransaction()
-        try {
+        database.runInTransaction {
             when (op.phase) {
-                OperationPhase.PUBLISH_INTENT -> database.markSynced(op.taskKey, op.sourceId, op.path, size, modified, checkNotNull(op.sha256))
+                OperationPhase.PUBLISH_INTENT -> database.markSynced(
+                    op.taskKey, op.sourceId, op.path, size, modified, checkNotNull(op.sha256)
+                )
                 OperationPhase.MOVE_INTENT -> database.removeSynced(op.taskKey, op.sourceId, op.path)
                 else -> error("No rename intent")
             }
-            update(db, op, OperationPhase.COMMITTED, op.sha256)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            update(op, OperationPhase.COMMITTED, op.sha256)
         }
     }
 
     fun noteRecovery(op: JournalOperation, observation: RecoveryObservation) {
-        val values = ContentValues().apply {
-            put("recovery_observation", observation.name)
-            if (observation.allowsFreshPlan) put("phase", OperationPhase.NOT_APPLIED.name)
-        }
-        check(updateRow(database.writableDatabase, op, values) == 1) { "Operation journal state changed" }
+        check(dao.noteRecovery(
+            op.runId, op.taskKey, op.sourceId, op.path, op.phase.name,
+            if (observation.allowsFreshPlan) OperationPhase.NOT_APPLIED.name else op.phase.name,
+            observation.name
+        ) == 1) { "Operation journal state changed" }
     }
 
-    fun pending(taskKey: String): List<JournalOperation> = database.readableDatabase.rawQuery(
-        """SELECT run_id,source_id,path,staging_path,phase,sha256 FROM file_operations
-           WHERE task_key=? AND phase IN ('TEMP_UPLOAD','VERIFIED','PUBLISH_INTENT','MOVE_INTENT') ORDER BY rowid""",
-        arrayOf(taskKey)
-    ).use { cursor ->
-        buildList {
-            while (cursor.moveToNext()) add(JournalOperation(cursor.getString(0), taskKey, cursor.getString(1),
-                cursor.getString(2), cursor.getString(3), OperationPhase.valueOf(cursor.getString(4)), cursor.getString(5)))
-        }
-    }
+    fun pending(taskKey: String): List<JournalOperation> = dao.pending(taskKey).map { it.toJournalOperation() }
 
-    private fun update(db: SQLiteDatabase, op: JournalOperation, phase: OperationPhase, sha256: String?) {
-        val values = ContentValues().apply { put("phase", phase.name); put("sha256", sha256) }
-        check(updateRow(db, op, values) == 1) { "Operation journal state changed" }
-    }
+    private fun JournalOperation.toEntity() = FileOperationEntity(
+        runId, taskKey, sourceId, path, stagingPath, phase.name, sha256
+    )
 
-    private fun updateRow(db: SQLiteDatabase, op: JournalOperation, values: ContentValues) =
-        db.update("file_operations", values, "run_id=? AND task_key=? AND source_id=? AND path=? AND phase=?",
-            arrayOf(op.runId, op.taskKey, op.sourceId, op.path, op.phase.name))
-
-    companion object {
-        fun createTables(db: SQLiteDatabase) {
-            db.execSQL("CREATE INDEX runs_task ON runs(task_key)")
-            db.execSQL("""CREATE TABLE file_operations (
-                run_id TEXT NOT NULL REFERENCES runs(id), task_key TEXT NOT NULL, source_id TEXT NOT NULL,
-                path TEXT NOT NULL, staging_path TEXT NOT NULL, phase TEXT NOT NULL, sha256 TEXT, recovery_observation TEXT,
-                PRIMARY KEY(run_id, path)
-            )""")
-            db.execSQL("CREATE INDEX file_operations_task_phase ON file_operations(task_key, phase)")
-        }
-    }
+    private fun FileOperationEntity.toJournalOperation() = JournalOperation(
+        runId, taskKey, sourceId, path, stagingPath, OperationPhase.valueOf(phase), sha256
+    )
 }

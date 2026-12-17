@@ -35,7 +35,7 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
     private val appContext = context.applicationContext
     private val settings = LocalSettingsDataSource(appContext.getSharedPreferences("mirusync", Context.MODE_PRIVATE))
     private val sourceSelection = SourceSelection(appContext.contentResolver, settings)
-    private val database = BackupDatabase(appContext)
+    private val database = BackupDatabase.create(appContext)
     private val scanCoordinator = SourceScanCoordinator(SourceScanner(appContext.contentResolver), ScanStore(database))
     private val executor = SyncExecutor(appContext.contentResolver, database)
     private val executionGate = SyncExecutionGate()
