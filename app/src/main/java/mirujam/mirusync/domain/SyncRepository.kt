@@ -1,6 +1,7 @@
 package mirujam.mirusync.domain
 
 import mirujam.mirusync.domain.model.RepositoryResult
+import mirujam.mirusync.domain.model.OperationPage
 import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
@@ -25,4 +26,5 @@ interface SyncRepository {
     suspend fun execute(connection: ServerConnection, scan: SyncSnapshot, taskKey: String, expectedPlan: SyncPreviewResult, approveBulkDeletes: Boolean, onProgress: (SyncProgress) -> Unit): RepositoryResult<SyncExecutionResult>
     suspend fun testConnection(connection: ServerConnection): RepositoryResult<String>
     suspend fun history(): RunHistory
+    suspend fun operations(runId: String, page: Int): OperationPage
 }

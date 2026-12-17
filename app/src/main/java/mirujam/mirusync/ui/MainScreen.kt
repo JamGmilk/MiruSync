@@ -294,7 +294,7 @@ fun MiruSyncScreen(
                 item {
                     SectionTitle("当前目标 · 最近运行结果", icon = Icons.Filled.History)
                     Text("上次完整成功：${history.lastSuccessFinished?.let(::displayTime) ?: "暂无完成时间"}")
-                    RunCard(latest)
+                    RunCard(latest, uiState.canEdit, onAction)
                     if (latest.status != "SUCCESS" && sources.isNotEmpty()) {
                         TextButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.Scan) }) { Text("重新扫描后预览重试") }
                     }
@@ -302,7 +302,7 @@ fun MiruSyncScreen(
                         Text(if (showHistory) "收起历史" else "查看最近 ${history.recent.size} 次运行")
                     }
                 }
-                if (showHistory) items(history.recent.size - 1) { RunCard(history.recent[it + 1]) }
+                if (showHistory) items(history.recent.size - 1) { RunCard(history.recent[it + 1], uiState.canEdit, onAction) }
             }
             if (previewOperations == null && (sources.isNotEmpty() || host.isNotBlank())) item {
                 TextButton(enabled = uiState.canEdit, onClick = { onAction(MainAction.RemoveTask) }) { Text("移除本地任务配置") }
@@ -327,6 +327,7 @@ fun MiruSyncScreen(
         }
     }
 
+    uiState.operationLog?.let { OperationLogDialog(it, onAction) }
     if (uiState.editor != null) ServerEditorDialog(uiState, onAction)
     if (uiState.sourceDraft != null || uiState.removing != null) SourceDialog(uiState, onAction)
     if (uiState.confirmation == Confirmation.REMOVE_TASK) {
@@ -488,7 +489,7 @@ private fun ExecutionConfirmationDialog(
 private fun displayTime(millis: Long) = DateFormat.getDateTimeInstance().format(Date(millis))
 
 @Composable
-private fun RunCard(run: RunSummary) {
+private fun RunCard(run: RunSummary, enabled: Boolean, onAction: (MainAction) -> Unit) {
     Card(shape = RoundedCornerShape(20.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
         Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Surface(shape = RoundedCornerShape(14.dp), color = if (run.status == "SUCCESS") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer) {
@@ -499,6 +500,7 @@ private fun RunCard(run: RunSummary) {
                 Text("开始于 ${displayTime(run.started)}", style = MaterialTheme.typography.bodySmall)
                 run.problemPath?.let { Text("首个异常或中止位置：$it", color = MaterialTheme.colorScheme.error) }
                 Text(run.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(enabled = enabled, onClick = { onAction(MainAction.ShowOperations(run.id)) }) { Text("查看文件操作记录") }
             }
         }
     }

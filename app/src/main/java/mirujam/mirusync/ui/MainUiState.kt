@@ -1,6 +1,8 @@
 package mirujam.mirusync.ui
 
 import mirujam.mirusync.domain.PlannedAction
+import mirujam.mirusync.domain.model.OperationPage
+import mirujam.mirusync.domain.model.RunSummary
 import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
@@ -45,6 +47,8 @@ data class ConnectionStatus(val message: String, val succeeded: Boolean)
 enum class Operation { LOADING, LOAD_FAILED, IDLE, SAVING, TESTING, SCANNING, PREVIEWING, EXECUTING }
 enum class Confirmation { NONE, EXECUTION, PARTIAL_UPLOAD, BULK_DELETE, REMOVE_TASK }
 
+data class OperationLog(val run: RunSummary, val page: Int, val result: OperationPage? = null, val failed: Boolean = false)
+
 data class MainUiState(
     val settings: ServerSettings = ServerSettings(),
     val editor: ServerSettings? = null,
@@ -59,11 +63,12 @@ data class MainUiState(
     val syncStatus: String? = null,
     val preview: SyncPreviewUiState? = null,
     val history: RunHistory? = null,
+    val operationLog: OperationLog? = null,
     val message: String? = null,
     val connectionStatus: ConnectionStatus? = null
 ) {
     val idle get() = operation == Operation.IDLE
-    val canEdit get() = idle && confirmation == Confirmation.NONE && editor == null && sourceDraft == null && removing == null
+    val canEdit get() = idle && operationLog == null && confirmation == Confirmation.NONE && editor == null && sourceDraft == null && removing == null
     val syncBusy get() = operation == Operation.PREVIEWING || operation == Operation.EXECUTING
 
     override fun toString() = "MainUiState(operation=$operation, confirmation=$confirmation)"
@@ -95,5 +100,10 @@ sealed interface MainAction {
     data object NetworkPermissionRequired : MainAction
     data class NetworkPermissionResult(val granted: Boolean) : MainAction
     data object TestConnection : MainAction
+    data class ShowOperations(val runId: String) : MainAction
+    data object PreviousPage : MainAction
+    data object NextPage : MainAction
+    data object RetryPage : MainAction
+    data object CloseOperations : MainAction
     data object RetryLoad : MainAction
 }

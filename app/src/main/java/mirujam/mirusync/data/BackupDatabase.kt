@@ -6,6 +6,8 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import mirujam.mirusync.domain.SyncedRecord
+import mirujam.mirusync.domain.model.OperationPage
+import mirujam.mirusync.domain.model.RunOperation
 import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.RunSummary
 
@@ -132,13 +134,30 @@ class BackupDatabase(context: Context) : SQLiteOpenHelper(context, "mirusync.db"
         check(writableDatabase.update("runs", values, "id=? AND status='RUNNING'", arrayOf(id)) == 1)
     }
 
+    internal fun operations(taskKey: String, runId: String, page: Int): OperationPage {
+        require(page >= 0)
+        val pageSize = 50
+        val rows = readableDatabase.rawQuery(
+            """SELECT f.path,f.staging_path,f.phase,f.recovery_observation FROM file_operations f
+               JOIN runs r ON r.id=f.run_id AND r.task_key=f.task_key
+               WHERE f.task_key=? AND f.run_id=? ORDER BY f.rowid DESC LIMIT ? OFFSET ?""",
+            arrayOf(taskKey, runId, (pageSize + 1).toString(), (page.toLong() * pageSize).toString())
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(RunOperation(cursor.getString(0), cursor.getString(1),
+                    cursor.getString(2), cursor.getString(3)))
+            }
+        }
+        return OperationPage(rows.take(pageSize), rows.size > pageSize)
+    }
+
     fun history(taskKey: String): RunHistory {
         val db = writableDatabase
         val recent = db.rawQuery(
-            "SELECT status,summary,started,problem_path FROM runs WHERE task_key=? ORDER BY rowid DESC LIMIT 20", arrayOf(taskKey)
+            "SELECT status,summary,started,problem_path,id FROM runs WHERE task_key=? ORDER BY rowid DESC LIMIT 20", arrayOf(taskKey)
         ).use { cursor ->
             buildList {
-                while (cursor.moveToNext()) add(RunSummary(cursor.getString(0), cursor.getString(1), cursor.getLong(2), cursor.getString(3)))
+                while (cursor.moveToNext()) add(RunSummary(cursor.getString(0), cursor.getString(1), cursor.getLong(2), cursor.getString(3), cursor.getString(4)))
             }
         }
         val success = db.rawQuery(

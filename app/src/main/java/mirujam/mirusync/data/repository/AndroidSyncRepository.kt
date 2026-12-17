@@ -20,6 +20,7 @@ import mirujam.mirusync.data.remote.SyncExecutor
 import mirujam.mirusync.domain.SyncRepository
 import mirujam.mirusync.domain.model.FailureCategory
 import mirujam.mirusync.domain.model.RepositoryResult
+import mirujam.mirusync.domain.model.OperationPage
 import mirujam.mirusync.domain.model.RunHistory
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
@@ -231,6 +232,10 @@ class AndroidSyncRepository(context: Context) : SyncRepository {
             config.password.fill('\u0000')
             connection.password.fill('\u0000')
         }
+    }
+
+    override suspend fun operations(runId: String, page: Int): OperationPage = withContext(Dispatchers.IO) {
+        configMutex.withLock { database.operations(settings.loadServerSettings().key(), runId, page) }
     }
 
     override suspend fun history(): RunHistory = withContext(Dispatchers.IO) {

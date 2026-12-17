@@ -46,7 +46,10 @@ data class SourceRoot(
     val hasReadPermission: Boolean
 )
 
-data class RunSummary(val status: String, val summary: String, val started: Long, val problemPath: String?)
+data class RunSummary(val status: String, val summary: String, val started: Long, val problemPath: String?, val id: String)
+
+data class RunOperation(val path: String, val stagingPath: String, val phase: String, val observation: String?)
+data class OperationPage(val entries: List<RunOperation>, val hasNext: Boolean)
 data class RunHistory(val recent: List<RunSummary>, val lastSuccessFinished: Long?)
 
 data class ServerSettings(

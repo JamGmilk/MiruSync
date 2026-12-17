@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import mirujam.mirusync.domain.model.RepositoryResult
 import mirujam.mirusync.domain.SyncRepository
+import mirujam.mirusync.domain.model.RunSummary
 import mirujam.mirusync.domain.model.ServerConnection
 import mirujam.mirusync.domain.model.ServerSettings
 import mirujam.mirusync.domain.model.SourceRoot
@@ -54,6 +55,7 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
                     else "未获得局域网访问权限，未连接服务器。可在系统应用权限设置中允许访问附近设备后重试。"
                 mutable.update { it.copy(message = text) }
             }
+            current.operationLog != null -> handleLog(action, current.operationLog)
             current.confirmation != Confirmation.NONE -> handleConfirmation(action, current)
             current.editor != null -> handleEditor(action, current.editor, current.password)
             current.sourceDraft != null || current.removing != null -> handleSourceDialog(action, current)
@@ -100,8 +102,38 @@ class MainViewModel(private val repository: SyncRepository) : ViewModel() {
         }
     }
 
+    private fun handleLog(action: MainAction, log: OperationLog) {
+        when (action) {
+            MainAction.CloseOperations -> {
+                work?.cancel()
+                mutable.update { it.copy(operationLog = null) }
+            }
+            MainAction.NextPage -> if (log.result?.hasNext == true) showLog(log.run, log.page + 1)
+            MainAction.PreviousPage -> if (log.page > 0 && (log.failed || log.result != null)) showLog(log.run, log.page - 1)
+            MainAction.RetryPage -> if (log.failed) showLog(log.run, log.page)
+            else -> Unit
+        }
+    }
+
+    private fun showLog(run: RunSummary, page: Int) {
+        val loading = OperationLog(run, page)
+        mutable.update { it.copy(operationLog = loading) }
+        work = viewModelScope.launch {
+            val log = try {
+                loading.copy(result = repository.operations(run.id, page))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                loading.copy(failed = true)
+            }
+            currentCoroutineContext().ensureActive()
+            mutable.update { it.copy(operationLog = log) }
+        }
+    }
+
     private fun handleHome(action: MainAction, current: MainUiState) {
         when (action) {
+            is MainAction.ShowOperations -> current.history?.recent?.singleOrNull { it.id == action.runId }?.let { showLog(it, 0) }
             MainAction.RemoveTask -> mutable.update { it.copy(confirmation = Confirmation.REMOVE_TASK, password = "") }
             MainAction.ShowServerDialog -> mutable.update { it.copy(editor = it.settings, password = "") }
             is MainAction.UpdatePassword -> if (current.scan?.let { it.complete || it.partialUploadAvailable } == true) {
