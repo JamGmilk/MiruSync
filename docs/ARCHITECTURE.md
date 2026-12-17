@@ -66,7 +66,7 @@ mirujam.mirusync/
 - 使用 `ACTION_OPEN_DOCUMENT_TREE`（Compose 可用 Activity Result 封装）选择用户明确指定的文件夹。
 - 成功后以 `takePersistableUriPermission` 保存读取授权。镜像源不请求写授权。保存 tree URI 与展示信息，不把临时路径假设成可重启访问的文件路径。
 - 当前通过 `DocumentsContract` 递归查询每层条目，读取 document ID、display name、MIME、size、last modified；大小或修改时间可为空。查询逐层执行，检查 Android `DocumentsContract` 的 `EXTRA_LOADING`、`EXTRA_ERROR`、`EXTRA_INFO` 及 `ContentResolver.EXTRA_TOTAL_COUNT`。存在加载、错误、可能缺项的提示或未知/不匹配总数时要求重扫；不推测 provider 私有分页协议，也无法识别 provider 未报告的遗漏。
-- 扫描根和子项检查 `COLUMN_FLAGS`，缺失、`FLAG_PARTIAL`、虚拟文档或负大小会使扫描不完整。`SourceScanner.verifiedSize` 在 `ContentResolver.openInputStream` 前和发布前核对单行查询、状态、文档标识、文件名、非目录类型、大小和可空修改时间。不能确定大小时不发布。使用 document URI 读流，不转 `File`，不请求写权限。
+- 目录查询核对初始行数、实读行数、结束行数和附加完整性标志。扫描根和子项检查 `COLUMN_FLAGS`，缺失、有非整数或越界值、`FLAG_PARTIAL`、虚拟文档或负大小会使扫描不完整；大小和时间可空，但非空值必须是整数。`SourceScanner.verifiedSize` 在 `ContentResolver.openInputStream` 前和发布前核对单行查询、状态、文档标识、文件名、非目录类型、大小和可空修改时间。不能确定大小时不发布。使用 document URI 读流，不转 `File`，不请求写权限。
 - 扫描在 I/O dispatcher 进行；`ScanStore` 以 256 条为批写入文件和目录，最后事务将来源扫描发布为 `COMPLETE`。保留最新尝试及最后成功版本；下次扫描将遗留的 `SCANNING` 标为中断，并清理非当前任务或已移除来源的扫描。历史版本不作为执行证据。规划仍将快照和索引读入内存；已有万级纯 JVM planner 数据，设备端峰值内存未实测。
 - 对 SAF 不宣称存在通用可靠的增量目录变更通知。每次同步可重枚举树并与本地数据库比较；重枚举不等于重新传输文件。
 - 无法取得修改时间时用大小辅助。当前快速跳过不回读内容，可能漏检同大小、同时间的修改；SHA-256 用于上传校验与回收前核对，尚无可选的全量一致性检查。

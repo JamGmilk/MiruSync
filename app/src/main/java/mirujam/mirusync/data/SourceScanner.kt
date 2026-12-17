@@ -60,7 +60,8 @@ internal class SourceScanner(private val resolver: ContentResolver) {
                     val flagsCol = it.getColumnIndexOrThrow(Document.COLUMN_FLAGS)
                     val sizeCol = it.getColumnIndex(Document.COLUMN_SIZE)
                     val modifiedCol = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
-                    it.checkCompleteness(it.count)
+                    val initialCount = it.count
+                    it.checkCompleteness(initialCount)
                     val names = hashSetOf<String>()
                     var rows = 0
                     while (it.moveToNext()) {
@@ -85,8 +86,7 @@ internal class SourceScanner(private val resolver: ContentResolver) {
                             onProgress(files, visited)
                         }
                     }
-                    if (rows != it.count) throw Incomplete("目录条目数在读取期间变化")
-                    it.checkCompleteness(rows)
+                    it.checkFinalCount(initialCount, rows)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -108,18 +108,18 @@ internal class SourceScanner(private val resolver: ContentResolver) {
     private fun isDirectory(uri: Uri, id: String): Boolean = resolver.query(
         uri, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS), null, null, null
     )?.use { cursor ->
-        cursor.checkCompleteness(cursor.count)
-        if (cursor.count != 1 || !cursor.moveToFirst()) return false
+        if (!cursor.startSingleRow()) return false
         cursor.requireSupported(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS))
-        cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)) == id &&
+        val matches = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)) == id &&
             cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)) == Document.MIME_TYPE_DIR
+        cursor.checkFinalCount(1, 1)
+        matches
     } ?: false
 
     /** Recheck the actual document, not just two possibly absent metadata columns. */
     fun verifiedSize(uri: Uri, expected: SyncFile): Long? = try {
         resolver.query(uri, PROJECTION, null, null, null)?.use { cursor ->
-            cursor.checkCompleteness(cursor.count)
-            if (cursor.count != 1 || !cursor.moveToFirst()) return null
+            if (!cursor.startSingleRow()) return null
             cursor.requireSupported(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS))
             val mime = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE))
             val size = cursor.sizeOrNull(cursor.getColumnIndex(Document.COLUMN_SIZE))
@@ -128,6 +128,7 @@ internal class SourceScanner(private val resolver: ContentResolver) {
                 cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)) == expected.relativePath.substringAfterLast('/') &&
                 cursor.longOrNull(cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED)) == expected.modifiedMillis &&
                 (expected.size == null || expected.size == size)
+            cursor.checkFinalCount(1, 1)
             size.takeIf { matches }
         }
     } catch (cancelled: CancellationException) {
@@ -137,8 +138,9 @@ internal class SourceScanner(private val resolver: ContentResolver) {
     }
 
     private fun Cursor.requireSupported(index: Int) {
-        if (isNull(index)) throw Incomplete("无法验证条目状态")
-        val flags = getInt(index)
+        val raw = longOrNull(index) ?: throw Incomplete("无法验证条目状态")
+        val flags = raw.toInt()
+        if (flags.toLong() != raw) throw Incomplete("条目状态超出有效范围")
         if (flags and Document.FLAG_PARTIAL != 0) throw Incomplete("存在尚未下载完整的条目")
         if (flags and Document.FLAG_VIRTUAL_DOCUMENT != 0) throw Incomplete("不支持直接读取虚拟文档")
     }
@@ -163,7 +165,22 @@ internal class SourceScanner(private val resolver: ContentResolver) {
         }
     }
 
-    private fun Cursor.longOrNull(index: Int) = if (index < 0 || isNull(index)) null else getLong(index)
+    private fun Cursor.startSingleRow(): Boolean {
+        if (count != 1) return false
+        checkCompleteness(1)
+        return moveToFirst()
+    }
+
+    private fun Cursor.checkFinalCount(initial: Int, rows: Int) {
+        if (initial != rows || count != rows) throw Incomplete("条目数在读取期间变化")
+        checkCompleteness(rows)
+    }
+
+    private fun Cursor.longOrNull(index: Int): Long? {
+        if (index < 0 || isNull(index)) return null
+        if (getType(index) != Cursor.FIELD_TYPE_INTEGER) throw Incomplete("提供程序返回非整数的状态、大小或时间")
+        return getLong(index)
+    }
 
     private class Incomplete(message: String) : Exception(message)
 
